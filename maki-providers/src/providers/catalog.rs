@@ -27,7 +27,7 @@ use maki_storage::auth::load_provider_credentials;
 use maki_storage::id::SessionRef;
 
 use crate::headers::HeaderError;
-use crate::model::{Model, ModelInfo, ModelPricing};
+use crate::model::{Model, ModelEffort, ModelInfo, ModelPricing};
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::anthropic::{self, shared};
 use crate::providers::codec::SessionCarrier;
@@ -39,7 +39,7 @@ use crate::providers::{
 };
 use crate::spec::ProviderRegistry;
 use crate::{
-    AgentError, EffortDialect, Message, ProviderEvent, ProviderUsage, RequestOptions,
+    AgentError, Effort, EffortDialect, Message, ProviderEvent, ProviderUsage, RequestOptions,
     StreamResponse, ThinkingConfig, dialect,
 };
 
@@ -63,6 +63,16 @@ pub(crate) const CATALOG_BACKED_BUILTINS: &[&str] = opencode::SLUGS;
 
 /// How the chat completions wire spells effort.
 const CHAT_DIALECT: EffortDialect<'static> = dialect::PREFER_HIGH;
+
+const EFFORT_OPTION: &str = "effort";
+const TOGGLE_OPTION: &str = "toggle";
+const OFF_EFFORT: &str = "none";
+
+fn apply_chat_effort(body: &mut Value, thinking: ThinkingConfig, model: &Model) {
+    CHAT_DIALECT.as_discovered(model, |dialect| {
+        thinking.apply_reasoning_effort(body, dialect, model);
+    });
+}
 
 /// Provider modules own their entry here; the catalog only reads it.
 const QUIRKS: &[(&[&str], ProviderQuirks)] = &[
@@ -353,6 +363,7 @@ pub struct CatalogMeta {
     pub pricing: Option<ModelPricing>,
     pub supports_thinking: Option<bool>,
     pub supports_vision: Option<bool>,
+    pub effort: Option<ModelEffort>,
 }
 
 impl CatalogMeta {
@@ -375,7 +386,7 @@ impl CatalogMeta {
             tier: None,
             provider_info: None,
             extra: None,
-            effort: None,
+            effort: self.effort.clone(),
         }
     }
 }
@@ -585,10 +596,16 @@ pub fn catalog_provider_if_available(provider_id: &str) -> Option<&'static Provi
 
 /// What a catalog provider's wire sends for `choice`. The messages wire
 /// spells thinking its own way, and a cold catalog leaves it as it is.
-pub(crate) fn sends_if_available(slug: &str, choice: ThinkingConfig) -> ThinkingConfig {
+pub(crate) fn sends_if_available(
+    slug: &str,
+    model: &Model,
+    choice: ThinkingConfig,
+) -> ThinkingConfig {
     catalog_provider_if_available(slug)
         .map(|data| match data.api_format {
-            EndpointType::ChatCompletions => CHAT_DIALECT.sends(choice),
+            EndpointType::ChatCompletions => {
+                CHAT_DIALECT.as_discovered(model, |dialect| dialect.sends(choice))
+            }
             EndpointType::Messages => choice,
         })
         .unwrap_or(choice)
@@ -756,6 +773,40 @@ fn published_limit(limit: Option<u32>) -> Option<u32> {
     limit.filter(|tokens| *tokens > 0)
 }
 
+/// models.dev lists the levels a model takes under `reasoning_options`. An
+/// effort row narrows the chat dialect, and a toggle or a listed `none` says
+/// off can be spelled out. A model that lists no effort keeps the dialect.
+fn parse_effort(model: &schema::CatalogModel) -> Option<ModelEffort> {
+    let mut supported = Vec::new();
+    let mut send_off = false;
+    for option in &model.reasoning_options {
+        match option.kind.as_str() {
+            EFFORT_OPTION => {
+                for value in &option.values {
+                    if value == OFF_EFFORT {
+                        send_off = true;
+                        continue;
+                    }
+                    match value.parse::<Effort>() {
+                        Ok(level) => supported.push(level),
+                        Err(_) => {
+                            debug!(effort = %value, "dropping an effort level maki has no name for");
+                        }
+                    }
+                }
+            }
+            TOGGLE_OPTION => send_off = true,
+            _ => {}
+        }
+    }
+    supported.sort_unstable();
+    supported.dedup();
+    (!supported.is_empty()).then_some(ModelEffort {
+        supported,
+        send_off: send_off.then_some(true),
+    })
+}
+
 fn parse_model(model: &schema::CatalogModel) -> CatalogMeta {
     let limit = model.limit.as_ref();
     // A published `modalities` answers the vision question on its own; only a
@@ -777,6 +828,7 @@ fn parse_model(model: &schema::CatalogModel) -> CatalogMeta {
         }),
         supports_thinking: model.reasoning,
         supports_vision,
+        effort: parse_effort(model),
     }
 }
 
@@ -844,8 +896,7 @@ impl CatalogTransport {
                     opts.thinking,
                     auth.top_p,
                 );
-                opts.thinking
-                    .apply_reasoning_effort(&mut body, &CHAT_DIALECT, model);
+                apply_chat_effort(&mut body, opts.thinking, model);
                 self.chat_compat
                     .do_stream(model, &HeaderMap::new(), &body, event_tx, auth)
                     .await
@@ -1146,20 +1197,23 @@ mod tests {
 
     use tokio::sync::OnceCell;
 
-    use super::schema::{CatalogCost, CatalogIndex, CatalogLimits, CatalogModel, CatalogProvider};
+    use super::schema::{
+        CatalogCost, CatalogIndex, CatalogLimits, CatalogModel, CatalogProvider,
+        CatalogReasoningOption,
+    };
     use std::sync::Arc;
 
     use super::{
-        Authentication, CatalogData, CatalogMeta, CatalogTransport, EndpointType, ProviderData,
-        ProviderQuirks, SessionRef, StateDir, available_if_warm, determine_catalog_format,
-        parse_model, quirks_for,
+        Authentication, CatalogData, CatalogMeta, CatalogTransport, EFFORT_OPTION, EndpointType,
+        OFF_EFFORT, ProviderData, ProviderQuirks, SessionRef, StateDir, TOGGLE_OPTION,
+        apply_chat_effort, available_if_warm, determine_catalog_format, parse_model, quirks_for,
     };
-    use crate::model::{FactSources, Model, ModelEntry, ModelInfo, ModelPricing};
+    use crate::model::{FactSources, Model, ModelEffort, ModelEntry, ModelInfo, ModelPricing};
     use crate::provider::Provider;
     use crate::providers::{ResolvedAuth, Timeouts, opencode};
     use crate::spec::ProviderRegistry;
     use crate::test_support::{Canned, serve};
-    use crate::{AgentError, Effort, ModelFamily, ModelTier, RequestOptions};
+    use crate::{AgentError, Effort, ModelFamily, ModelTier, RequestOptions, ThinkingConfig};
     use test_case::test_case;
 
     const SESSION_HEADER: &str = "x-opencode-session";
@@ -1197,6 +1251,7 @@ mod tests {
     const CATALOG_API_URL: &str = "https://catalog.example/v1";
     const LISTED_MODEL: &str = "listed";
     const REJECTED: &[Canned] = &[Canned::json(401, r#"{"error":{"message":"no"}}"#)];
+    const BUDGET_OPTION: &str = "budget_tokens";
 
     #[test]
     fn new_rejects_no_auth() {
@@ -1251,6 +1306,7 @@ mod tests {
             }),
             supports_thinking: Some(false),
             supports_vision: Some(false),
+            effort: None,
         }
     }
 
@@ -2148,6 +2204,25 @@ mod tests {
         }
     }
 
+    fn reasoning_option(kind: &str, values: &[&str]) -> CatalogReasoningOption {
+        CatalogReasoningOption {
+            kind: kind.into(),
+            values: values.iter().map(|value| (*value).into()).collect(),
+        }
+    }
+
+    fn effort_row(values: &[&str], toggle: bool) -> CatalogModel {
+        let mut reasoning_options = vec![reasoning_option(EFFORT_OPTION, values)];
+        if toggle {
+            reasoning_options.push(reasoning_option(TOGGLE_OPTION, &[]));
+        }
+        CatalogModel {
+            reasoning: Some(true),
+            reasoning_options,
+            ..Default::default()
+        }
+    }
+
     /// `poe/novita/glm-4.6` ships `0/0`, and a zero that survives here becomes
     /// `"max_tokens": 0` on the wire and a window that overflows on every turn.
     #[test_case(Some(0),       Some(0),       None,            None            ; "zero_is_not_a_limit")]
@@ -2171,6 +2246,56 @@ mod tests {
 
         assert_eq!(meta.context, expected_context);
         assert_eq!(meta.output, expected_output);
+    }
+
+    #[test_case(
+        vec![],
+        None
+        ; "no_options_keep_the_dialect"
+    )]
+    #[test_case(
+        vec![(TOGGLE_OPTION, &[][..])],
+        None
+        ; "a_toggle_alone_keeps_the_dialect"
+    )]
+    #[test_case(
+        vec![(EFFORT_OPTION, &["low", "bogus", "max"][..])],
+        Some((&[Effort::Low, Effort::Max][..], None))
+        ; "known_levels_are_sorted_and_unknown_dropped"
+    )]
+    #[test_case(
+        vec![
+            (TOGGLE_OPTION, &[][..]),
+            (EFFORT_OPTION, &[OFF_EFFORT, "high", "low"][..])
+        ],
+        Some((&[Effort::Low, Effort::High][..], Some(true)))
+        ; "none_and_toggle_set_the_off_switch"
+    )]
+    #[test_case(
+        vec![
+            (EFFORT_OPTION, &[OFF_EFFORT][..]),
+            (BUDGET_OPTION, &[][..])
+        ],
+        None
+        ; "levels_are_required"
+    )]
+    fn catalog_reasoning_options_become_a_model_effort(
+        options: Vec<(&str, &[&str])>,
+        expected: Option<(&[Effort], Option<bool>)>,
+    ) {
+        let meta = parse_model(&CatalogModel {
+            reasoning_options: options
+                .into_iter()
+                .map(|(kind, values)| reasoning_option(kind, values))
+                .collect(),
+            ..Default::default()
+        });
+        let expected = expected.map(|(supported, send_off)| ModelEffort {
+            supported: supported.to_vec(),
+            send_off,
+        });
+
+        assert_eq!(meta.model_info(LISTED_MODEL).effort, expected);
     }
 
     fn catalog_index(
@@ -2262,6 +2387,33 @@ mod tests {
         super::seed_catalog_for_tests(index, state_dir);
 
         assert_eq!(Model::from_spec(spec).unwrap().adaptive_effort(), expected);
+    }
+
+    #[test_case(ThinkingConfig::Effort(Effort::Max), Some(Effort::Max), "max" ; "max_passes_through")]
+    #[test_case(ThinkingConfig::Effort(Effort::XHigh), Some(Effort::High), "high" ; "xhigh_snaps_to_the_nearest_listed")]
+    #[test_case(ThinkingConfig::Effort(Effort::Low), Some(Effort::Low), "low" ; "low_passes_through")]
+    #[test_case(ThinkingConfig::Adaptive, Some(Effort::High), "high" ; "adaptive_uses_the_dialect_level")]
+    #[test_case(ThinkingConfig::Off, None, "none" ; "toggle_spells_off")]
+    fn opencode_go_catalog_effort_reaches_the_chat_wire(
+        thinking: ThinkingConfig,
+        shown: Option<Effort>,
+        sent: &str,
+    ) {
+        let (_tmp, state_dir) = temp_state_dir();
+        let models = HashMap::from([(
+            LISTED_MODEL.into(),
+            effort_row(&["low", "high", "max"], true),
+        )]);
+        super::seed_catalog_for_tests(
+            catalog_index(opencode::GO_SLUG, CHAT_NPM, Some(CATALOG_API_URL), models),
+            state_dir,
+        );
+        let model = Model::from_spec(&format!("{}/{LISTED_MODEL}", opencode::GO_SLUG)).unwrap();
+
+        assert_eq!(thinking.shown(&model).level(), shown);
+        let mut body = serde_json::json!({});
+        apply_chat_effort(&mut body, thinking, &model);
+        assert_eq!(body["reasoning_effort"].as_str(), Some(sent));
     }
 
     #[test]
@@ -3025,6 +3177,16 @@ pub(crate) mod schema {
         pub reasoning: Option<bool>,
         #[serde(default)]
         pub modalities: Option<CatalogModalities>,
+        #[serde(default)]
+        pub reasoning_options: Vec<CatalogReasoningOption>,
+    }
+
+    #[derive(Deserialize, Serialize, Clone)]
+    pub struct CatalogReasoningOption {
+        #[serde(rename = "type")]
+        pub kind: String,
+        #[serde(default)]
+        pub values: Vec<String>,
     }
 
     #[derive(Deserialize, Serialize, Clone)]

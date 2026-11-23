@@ -1224,7 +1224,11 @@ impl EffortDialect<'_> {
 
     /// Discovery may list other levels than the dialect knows. The wire and
     /// the badge both read them through here, so the two never disagree.
-    fn as_discovered<R>(&self, model: &Model, render: impl FnOnce(&EffortDialect) -> R) -> R {
+    pub(crate) fn as_discovered<R>(
+        &self,
+        model: &Model,
+        render: impl FnOnce(&EffortDialect) -> R,
+    ) -> R {
         match model.discovered_effort() {
             Some(effort) => render(&effort.refine(self)),
             None => render(self),
