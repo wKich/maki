@@ -99,7 +99,7 @@ pub(crate) const GO_SPEC: ProviderSpec = ProviderSpec {
     family: ModelFamily::Generic,
     supports_thinking: false,
     supports_deferred_tools: false,
-    sends_thinking: |_, choice| sends_if_available(GO_SLUG, choice),
+    sends_thinking: |model, choice| sends_if_available(GO_SLUG, model, choice),
     thinking_fields_fallback: |_| None,
     accepts_arbitrary_models: true,
     catalog_is_authoritative: false,
@@ -126,7 +126,7 @@ fn sends_thinking(model: &Model, choice: ThinkingConfig) -> ThinkingConfig {
         .id
         .split_once('/')
         .map_or(ZEN_SLUG, |(sub_provider, _)| sub_provider);
-    sends_if_available(sub_provider, choice)
+    sends_if_available(sub_provider, model, choice)
 }
 
 fn create(timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
