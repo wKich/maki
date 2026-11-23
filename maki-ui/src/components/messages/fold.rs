@@ -4,13 +4,13 @@ use std::ops::Range;
 use maki_agent::ToolOutput;
 use maki_agent::tools::{
     BASH_TOOL_NAME, EDIT_TOOL_NAME, MULTIEDIT_TOOL_NAME, QUESTION_TOOL_NAME, READ_TOOL_NAME,
-    WRITE_TOOL_NAME,
+    TASK_TOOL_NAME, WRITE_TOOL_NAME,
 };
 use ratatui::text::{Line, Span};
 
 use crate::animation::spinner_str;
 use crate::components::tool_display::{TOOL_INDICATOR, append_right_info, header_label};
-use crate::components::{DisplayMessage, DisplayRole, ToolStatus};
+use crate::components::{BackgroundOutcome, DisplayMessage, DisplayRole, ToolStatus};
 use crate::theme;
 
 const EDIT_LINES_TOOL_NAME: &str = "edit_lines";
@@ -46,7 +46,8 @@ pub(super) fn is_foldable(msg: &DisplayMessage) -> bool {
     match &msg.role {
         DisplayRole::Thinking => true,
         DisplayRole::Tool(tool) => {
-            tool.name.as_ref() != QUESTION_TOOL_NAME && msg.background.is_none()
+            tool.name.as_ref() != QUESTION_TOOL_NAME
+                && (msg.background.is_none() || tool.name.as_ref() != TASK_TOOL_NAME)
         }
         _ => false,
     }
@@ -90,16 +91,24 @@ pub(super) fn summarize_fold(messages: &[DisplayMessage]) -> FoldSummary {
                         }
                     }
                 }
-                match tool.status {
-                    ToolStatus::InProgress => {
-                        summary.running += 1;
-                        summary.first_busy.get_or_insert(i);
-                    }
-                    ToolStatus::Success | ToolStatus::Error => {
-                        summary.finished += 1;
-                        summary.failed |= tool.status == ToolStatus::Error;
-                        count_tool(&mut summary, &tool.name);
-                    }
+                let running = msg
+                    .background
+                    .as_ref()
+                    .map_or(tool.status == ToolStatus::InProgress, |badge| {
+                        badge.outcome.is_none()
+                    });
+                if running {
+                    summary.running += 1;
+                    summary.first_busy.get_or_insert(i);
+                } else {
+                    summary.finished += 1;
+                    summary.failed |= msg
+                        .background
+                        .as_ref()
+                        .map_or(tool.status == ToolStatus::Error, |badge| {
+                            badge.outcome == Some(BackgroundOutcome::Error)
+                        });
+                    count_tool(&mut summary, &tool.name);
                 }
             }
             _ => {}
@@ -205,6 +214,7 @@ mod tests {
         Bash,
         Question,
         Background,
+        BackgroundTask,
         Assistant,
         User,
         Notice,
@@ -239,13 +249,23 @@ mod tests {
                 });
                 msg
             }
+            Kind::BackgroundTask => {
+                let mut msg =
+                    DisplayMessage::new(role(TASK_TOOL_NAME, ToolStatus::Success), String::new());
+                msg.background = Some(BackgroundBadge {
+                    id: "task".into(),
+                    started_at: None,
+                    outcome: None,
+                });
+                msg
+            }
             Kind::Assistant => DisplayMessage::new(DisplayRole::Assistant, String::from("answer")),
             Kind::User => DisplayMessage::new(DisplayRole::User, String::from("prompt")),
             Kind::Notice => DisplayMessage::new(DisplayRole::Notice, String::from("notice")),
         };
         if matches!(
             kind,
-            Kind::Tool | Kind::Bash | Kind::Question | Kind::Background
+            Kind::Tool | Kind::Bash | Kind::Question | Kind::Background | Kind::BackgroundTask
         ) {
             msg.text = String::from(HEADER);
         }
@@ -293,7 +313,8 @@ mod tests {
     #[test_case(&[Kind::User, Kind::Tool], &[(1, 2)] ; "user_message_bounds_a_run")]
     #[test_case(&[Kind::Tool, Kind::Notice, Kind::Tool], &[(0, 1), (2, 3)] ; "notice_splits_the_run")]
     #[test_case(&[Kind::Tool, Kind::Question, Kind::Tool], &[(0, 1), (2, 3)] ; "question_stays_visible_and_splits")]
-    #[test_case(&[Kind::Tool, Kind::Background, Kind::Tool], &[(0, 1), (2, 3)] ; "background_task_stays_visible_and_splits")]
+    #[test_case(&[Kind::Tool, Kind::Background, Kind::Tool], &[(0, 3)] ; "a_moved_bash_folds_into_the_run")]
+    #[test_case(&[Kind::Tool, Kind::BackgroundTask, Kind::Tool], &[(0, 1), (2, 3)] ; "a_moved_task_stays_visible_and_splits")]
     #[test_case(&[Kind::Thinking], &[(0, 1)] ; "single_item_still_folds")]
     #[test_case(&[], &[] ; "no_messages")]
     fn fold_plan_groups_maximal_runs(kinds: &[Kind], expected: &[(usize, usize)]) {
@@ -375,6 +396,44 @@ mod tests {
         ];
         assert_eq!(summarize_fold(&messages).instructions, 2);
         assert!(category_text(&summarize_fold(&messages)).ends_with("2 instructions"));
+    }
+
+    fn moved(name: &str, outcome: Option<BackgroundOutcome>) -> DisplayMessage {
+        let mut msg = tool(name, ToolStatus::Success);
+        msg.background = Some(BackgroundBadge {
+            id: "task".into(),
+            started_at: None,
+            outcome,
+        });
+        msg
+    }
+
+    #[test_case(None, 1, 0 ; "running_until_the_outcome_lands")]
+    #[test_case(Some(BackgroundOutcome::Done), 0, 1 ; "done_counts_the_call")]
+    fn summarize_reads_a_moved_call_from_its_badge(
+        outcome: Option<BackgroundOutcome>,
+        running: usize,
+        commands: usize,
+    ) {
+        let messages = vec![
+            tool(READ_TOOL_NAME, ToolStatus::Success),
+            moved(BASH_TOOL_NAME, outcome),
+        ];
+        let summary = summarize_fold(&messages);
+
+        assert_eq!(summary.running, running);
+        assert_eq!(summary.commands, commands);
+        assert_eq!(summary.finished, 1 + commands);
+        assert!(!summary.failed);
+    }
+
+    #[test]
+    fn summarize_marks_a_failed_moved_call() {
+        let summary = summarize_fold(&[moved(BASH_TOOL_NAME, Some(BackgroundOutcome::Error))]);
+
+        assert!(summary.failed);
+        assert_eq!(summary.commands, 1);
+        assert_eq!(summary.running, 0);
     }
 
     fn line_text(line: &Line<'_>) -> String {

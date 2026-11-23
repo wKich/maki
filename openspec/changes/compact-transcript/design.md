@@ -73,10 +73,10 @@ Fold {
 }
 ```
 
-Foldability: `Thinking` messages and `Tool` messages whose name is not `question`
-and whose `background` badge is absent. A fold is a maximal contiguous run of
-foldable messages. Everything else is a boundary and renders normally, matching
-the spec.
+Foldability: `Thinking` messages and `Tool` messages whose name is not `question`.
+A `task` row that moved to the background stays a boundary, as the spec requires;
+every other moved row folds. A fold is a maximal contiguous run of foldable
+messages. Everything else is a boundary and renders normally, matching the spec.
 
 ### Cache integration
 
@@ -96,8 +96,8 @@ including hidden ones. In compact mode the incremental loop differs:
 
 Add `Segment.fold: Option<usize>` so a summary row is clickable and searchable.
 `rebuild_tool_segment` first checks whether the tool is hidden in a collapsed
-fold. If so it rebuilds the summary; if the tool became a boundary (moved to the
-background), it invalidates from the fold start instead. `tool_output` skips the
+fold. If so it rebuilds the summary; if the tool became a boundary (a `task` moved
+to the background), it invalidates from the fold start instead. `tool_output` skips the
 summary rebuild because output alone changes neither counts nor the stable busy
 header; `tool_start`, `tool_done`, annotations, usage stamps, and background
 changes do rebuild it.
@@ -121,8 +121,10 @@ segment-based scroll position stays on the summary. A new
 | tools | every other foldable tool |
 | instructions | distinct `InstructionBlock::path` values |
 
-Only tools whose status is no longer `InProgress` count. Categories are emitted in
-that fixed order with correct singular/plural forms; zero categories are omitted.
+Only tools whose status is no longer `InProgress` count. A moved call reads its
+badge instead: no outcome yet counts as running, and a failed outcome marks the
+run failed. Categories are emitted in that fixed order with correct singular/plural
+forms; zero categories are omitted.
 
 The summary is a normal `Segment` with one line built from the marker, counts, and
 optional right-aligned turn usage. It takes the tool row background (`tool_bg`),
@@ -188,9 +190,10 @@ modes.
   not retained, same order of cost as today's search over visible tool output.
 - **Summary anchor at the bottom** → Explicitly unpin auto-scroll on expansion;
   test the clicked row stays visible.
-- **Moving a tool to the background changes the fold plan mid-turn** → Invalidate
-  from that message when the badge appears; the rows on either side become
-  separate runs.
+- **Moving a tool to the background changes the fold plan mid-turn** → A moved
+  `task` row invalidates from its message when the badge appears, so the rows on
+  either side become separate runs. Every other moved row stays inside its run and
+  the summary follows its badge.
 - **Folded text is not selectable or copyable** → Accepted; expand the run first.
 - **Startup-only setting** → Accepted; consistent with `ui.thinking_lines` and
   `ui.tool_output_lines`. Expanding a run covers seeing its details without a
