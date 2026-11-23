@@ -8,7 +8,7 @@ use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{DocPos, Selection, SelectionZone};
 use crate::theme::Theme;
 use crate::wrap;
-use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
+use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
     GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
@@ -3911,7 +3911,7 @@ fn expanded_fold_renders_the_same_rows_as_full_mode() {
 #[test]
 fn a_moved_task_splits_the_run_and_stays_visible() {
     let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_start(start("t1", TASK_TOOL_NAME));
     panel.tool_start(start("t2", BASH_TOOL_NAME));
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     assert_eq!(panel.folds.len(), 1);
@@ -3930,6 +3930,45 @@ fn a_moved_task_splits_the_run_and_stays_visible() {
     assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (1, 2));
     assert!(panel.cache.find_by_tool_id("t1").is_some());
     assert!(buffer_text(&terminal).contains(BACKGROUND_INDICATOR.trim()));
+}
+
+#[test]
+fn a_moved_bash_stays_in_the_run_and_counts_once_it_ends() {
+    let mut panel = compact_panel();
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_start(start("t2", BASH_TOOL_NAME));
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    panel.set_tool_background(
+        "t1",
+        BackgroundBadge {
+            id: "task".into(),
+            started_at: None,
+            outcome: None,
+        },
+    );
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
+    assert!(panel.cache.find_by_tool_id("t1").is_none());
+
+    panel.set_background_outcome("t1", BackgroundOutcome::Done);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "1 command");
+
+    panel.tool_done(done("t2"));
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "2 commands");
+    assert_eq!(
+        panel
+            .cache
+            .get(summary_seg(&panel, 0))
+            .unwrap()
+            .gutter
+            .as_ref()
+            .unwrap()
+            .content,
+        TOOL_INDICATOR
+    );
 }
 
 #[test]
