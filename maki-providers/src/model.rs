@@ -694,10 +694,14 @@ impl Model {
     }
 
     /// Discovery files its rows under the builtin slug, so a slug that
-    /// borrows a native row still finds them.
+    /// borrows a native row still finds them. A catalog row answers before
+    /// discovery lands, since models.dev publishes the ladder too.
     pub(crate) fn discovered_effort(&self) -> Option<ModelEffort> {
-        let spec = ProviderRegistry::for_slug(&self.provider)?;
-        model_registry::discovered(spec.slug, &self.id)?.effort
+        let slug =
+            ProviderRegistry::for_slug(&self.provider).map_or(&*self.provider, |spec| spec.slug);
+        model_registry::discovered(slug, &self.id)
+            .and_then(|info| info.effort)
+            .or_else(|| catalog::model_meta_if_available(slug, &self.id)?.effort)
     }
 
     /// The level `adaptive` is sent as for this model, or `None` where the
@@ -715,7 +719,7 @@ impl Model {
         match ProviderRegistry::get(&self.provider) {
             Some(spec) => (spec.sends_thinking)(self, choice),
             None if custom::is_declared(&self.provider) => choice,
-            None => catalog::sends_if_available(&self.provider, choice),
+            None => catalog::sends_if_available(&self.provider, self, choice),
         }
     }
 

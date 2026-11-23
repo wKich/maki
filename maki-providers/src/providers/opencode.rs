@@ -38,7 +38,7 @@ const ENV_VAR: &str = "OPENCODE_API_KEY";
 const ZEN_API_URL: &str = "https://opencode.ai/zen/v1";
 const GO_API_URL: &str = "https://opencode.ai/zen/go/v1";
 const ZEN_FEATURES: &str = "Dynamically discovered models via [models.dev](https://models.dev/) + all the models provided by Opencode Zen API";
-const GO_FEATURES: &str = "Dynamically discovered models via [models.dev](https://models.dev/) + all the models provided by Opencode Go API";
+const GO_FEATURES: &str = "Dynamically discovered models via [models.dev](https://models.dev/) + all the models provided by Opencode Go API, with each model's published reasoning effort levels";
 const GO_DISCOVERY_NOTE: &str = "No hardcoded model catalog. Use any model ID supported by this provider. An API key is required.";
 const CATALOG_UNAVAILABLE: &str = "the models.dev catalog is unavailable";
 
@@ -90,7 +90,7 @@ pub(crate) const GO_SPEC: ProviderSpec = ProviderSpec {
     family: ModelFamily::Generic,
     supports_thinking: false,
     supports_deferred_tools: false,
-    sends_thinking: |_, choice| sends_if_available(GO_SLUG, choice),
+    sends_thinking: |model, choice| sends_if_available(GO_SLUG, model, choice),
     thinking_fields_fallback: |_| None,
     accepts_arbitrary_models: true,
     catalog_is_authoritative: false,
@@ -117,7 +117,7 @@ fn sends_thinking(model: &Model, choice: ThinkingConfig) -> ThinkingConfig {
         .id
         .split_once('/')
         .map_or(ZEN_SLUG, |(sub_provider, _)| sub_provider);
-    sends_if_available(sub_provider, choice)
+    sends_if_available(sub_provider, model, choice)
 }
 
 fn create(timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
