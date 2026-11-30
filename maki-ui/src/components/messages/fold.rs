@@ -6,17 +6,26 @@ use maki_agent::tools::{
     BASH_TOOL_NAME, EDIT_TOOL_NAME, MULTIEDIT_TOOL_NAME, QUESTION_TOOL_NAME, READ_TOOL_NAME,
     TASK_TOOL_NAME, WRITE_TOOL_NAME,
 };
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use crate::animation::spinner_str;
-use crate::components::tool_display::{TOOL_INDICATOR, append_right_info, header_label};
-use crate::components::{BackgroundOutcome, DisplayMessage, DisplayRole, ToolStatus};
+use crate::components::tool_display::{
+    THINKING_LABEL, TOOL_INDICATOR, append_right_info, usage_columns,
+};
+use crate::components::{BackgroundOutcome, DisplayMessage, DisplayRole, ToolStatus, fit};
 use crate::theme;
 
 const EDIT_LINES_TOOL_NAME: &str = "edit_lines";
 const INSERT_LINES_TOOL_NAME: &str = "insert_lines";
+const BASH_COMMAND_KEY: &str = "command";
 const FOLD_EXPANDED_MARK: &str = "− ";
 const FOLD_SEPARATOR: &str = ", ";
+const DETAIL_SEPARATOR: &str = " · ";
+/// Columns of detail text a row that also carries counts has to keep, or the
+/// counts make way for the activity.
+const MIN_DETAIL_COLS: usize = 10;
 
 pub(super) struct Fold {
     pub first_msg: usize,
@@ -36,7 +45,8 @@ pub(super) struct FoldSummary {
     pub finished: usize,
     pub running: usize,
     pub failed: bool,
-    pub first_busy: Option<usize>,
+    /// The newest running tool, which is the one the summary names.
+    pub last_busy: Option<usize>,
     pub usage: Option<usize>,
     /// A reasoning stream that has not become a message yet.
     pub live_thought: bool,
@@ -114,7 +124,7 @@ pub(super) fn summarize_fold(messages: &[DisplayMessage]) -> FoldSummary {
                     });
                 if running {
                     summary.running += 1;
-                    summary.first_busy.get_or_insert(i);
+                    summary.last_busy = Some(i);
                 } else {
                     summary.finished += 1;
                     summary.failed |= msg
@@ -150,12 +160,95 @@ fn count_tool(summary: &mut FoldSummary, name: &str) {
     }
 }
 
+/// One line naming what the run is doing now: the streaming thought, else the
+/// latest running tool.
+struct LiveDetail {
+    prefix: String,
+    /// The same tool without its `(+N)` count, for rows that cannot hold it.
+    bare_prefix: Option<String>,
+    text: String,
+}
+
+impl LiveDetail {
+    /// Spans for a row `budget` columns wide. Keeps the `(+N)` suffix while it
+    /// leaves room for readable text, and gives the detail up when even the
+    /// bare prefix does not.
+    fn spans(&self, budget: usize, style: Style) -> Option<Vec<Span<'static>>> {
+        let prefix = if self.prefix.width() + MIN_DETAIL_COLS <= budget {
+            &self.prefix
+        } else {
+            self.bare_prefix
+                .as_ref()
+                .filter(|bare| bare.width() + MIN_DETAIL_COLS <= budget)?
+        };
+        Some(vec![
+            Span::styled(prefix.clone(), style),
+            Span::styled(self.text.clone(), style),
+        ])
+    }
+}
+
+fn live_detail(
+    summary: &FoldSummary,
+    messages: &[DisplayMessage],
+    thought: Option<&str>,
+) -> Option<LiveDetail> {
+    if let Some(line) = thought {
+        return Some(LiveDetail {
+            prefix: THINKING_LABEL.to_owned(),
+            bare_prefix: None,
+            text: one_line(line),
+        });
+    }
+    let msg = messages.get(summary.last_busy?)?;
+    let tool = msg.role.tool_name()?;
+    let others = summary.running.saturating_sub(1);
+    Some(LiveDetail {
+        prefix: if others == 0 {
+            format!("{tool}> ")
+        } else {
+            format!("{tool} (+{others})> ")
+        },
+        bare_prefix: (others > 0).then(|| format!("{tool}> ")),
+        text: one_line(tool_header(msg, tool)),
+    })
+}
+
+/// The text after a tool's `>`: bash's command when its input carries one,
+/// otherwise the first line of the header.
+fn tool_header<'a>(msg: &'a DisplayMessage, tool: &str) -> &'a str {
+    if tool == BASH_TOOL_NAME
+        && let Some(command) = msg
+            .tool_raw_input
+            .as_deref()
+            .and_then(|input| input.get(BASH_COMMAND_KEY))
+            .and_then(serde_json::Value::as_str)
+    {
+        return command;
+    }
+    msg.text
+        .split_once('\n')
+        .map_or(msg.text.as_str(), |(header, _)| header)
+}
+
+/// A label is one row: its first line, with control whitespace folded into
+/// single spaces.
+fn one_line(text: &str) -> String {
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The summary row's body, gutter marker, and whether the gutter spins.
 pub(super) fn summary_line(
     summary: &FoldSummary,
     messages: &[DisplayMessage],
     expanded: bool,
     width: u16,
+    thought: Option<&str>,
 ) -> (Vec<Line<'static>>, Span<'static>, bool) {
     let palette = theme::current();
     let (gutter, spins) = if expanded {
@@ -167,22 +260,50 @@ pub(super) fn summary_line(
     } else {
         (Span::styled(TOOL_INDICATOR, palette.tool_success), false)
     };
-    let body = if summary.finished == 0 && summary.running > 0 {
-        summary
-            .first_busy
-            .and_then(|i| messages.get(i))
-            .and_then(header_label)
-            .unwrap_or_default()
-    } else {
-        category_text(summary)
-    };
     let usage = summary
         .usage
         .and_then(|i| messages.get(i))
         .and_then(|msg| msg.turn_usage.as_deref());
-    let mut line = Line::from(Span::styled(body, palette.tool));
+    let budget = usize::from(width).saturating_sub(usage_columns(usage));
+    let body = summary_body(summary, messages, expanded, thought, budget);
+    let mut line = fit(body, budget);
     append_right_info(&mut line, None, usage, None, width);
     (vec![line], gutter, spins)
+}
+
+fn summary_body(
+    summary: &FoldSummary,
+    messages: &[DisplayMessage],
+    expanded: bool,
+    thought: Option<&str>,
+    budget: usize,
+) -> Vec<Span<'static>> {
+    let style = theme::current().tool_dim;
+    let counts = category_text(summary);
+    let detail = if expanded {
+        None
+    } else {
+        live_detail(summary, messages, thought)
+    };
+    let Some(detail) = detail else {
+        return vec![Span::styled(counts, style)];
+    };
+    let shared = if counts.is_empty() {
+        None
+    } else {
+        budget
+            .checked_sub(counts.width() + DETAIL_SEPARATOR.width())
+            .and_then(|rest| detail.spans(rest, style))
+    };
+    let Some(shared) = shared else {
+        return detail.spans(budget, style).unwrap_or_default();
+    };
+    let mut body = vec![
+        Span::styled(counts, style),
+        Span::styled(DETAIL_SEPARATOR, style),
+    ];
+    body.extend(shared);
+    body
 }
 
 fn category_text(summary: &FoldSummary) -> String {
@@ -221,6 +342,11 @@ mod tests {
 
     const HEADER: &str = "run";
     const USAGE: &str = "10 tokens";
+    const COMMAND: &str = "cargo nextest run -p maki-ui";
+    const LIVE_THOUGHT: &str = "weighing the options";
+    const NARROW: u16 = 40;
+
+    use crate::components::ELLIPSIS;
 
     #[derive(Clone, Copy)]
     enum Kind {
@@ -410,7 +536,7 @@ mod tests {
         assert_eq!(summary.tools, 0);
         assert_eq!(summary.running, 2);
         assert_eq!(summary.finished, 1);
-        assert_eq!(summary.first_busy, Some(1));
+        assert_eq!(summary.last_busy, Some(2));
     }
 
     #[test]
@@ -469,13 +595,28 @@ mod tests {
             .collect()
     }
 
+    fn summary_of(messages: &[DisplayMessage], thought: Option<&str>) -> String {
+        let (lines, ..) = summary_line(&summarize_fold(messages), messages, false, 80, thought);
+        line_text(&lines[0])
+    }
+
+    fn with_command(mut msg: DisplayMessage, command: &str) -> DisplayMessage {
+        msg.tool_raw_input = Some(Arc::new(serde_json::json!({ "command": command })));
+        msg
+    }
+
+    fn running(name: &str) -> DisplayMessage {
+        tool(name, ToolStatus::InProgress)
+    }
+
     #[test]
     fn summary_marks_success_with_a_green_dot() {
         let messages = vec![
             tool(BASH_TOOL_NAME, ToolStatus::Success),
             tool(READ_TOOL_NAME, ToolStatus::Success),
         ];
-        let (lines, gutter, spins) = summary_line(&summarize_fold(&messages), &messages, false, 80);
+        let (lines, gutter, spins) =
+            summary_line(&summarize_fold(&messages), &messages, false, 80, None);
 
         assert_eq!(gutter.content, TOOL_INDICATOR);
         assert_eq!(gutter.style, theme::current().tool_success);
@@ -486,7 +627,8 @@ mod tests {
     #[test]
     fn summary_is_expanded_minus_with_counts() {
         let messages = vec![tool(BASH_TOOL_NAME, ToolStatus::Success)];
-        let (lines, gutter, spins) = summary_line(&summarize_fold(&messages), &messages, true, 80);
+        let (lines, gutter, spins) =
+            summary_line(&summarize_fold(&messages), &messages, true, 80, None);
 
         assert_eq!(gutter.content, FOLD_EXPANDED_MARK);
         assert!(!spins);
@@ -494,26 +636,140 @@ mod tests {
     }
 
     #[test]
-    fn summary_shows_the_first_busy_header_before_any_finish() {
-        let messages = vec![tool(BASH_TOOL_NAME, ToolStatus::InProgress)];
-        let (lines, _, spins) = summary_line(&summarize_fold(&messages), &messages, false, 80);
+    fn summary_names_the_latest_running_tool_before_any_finish() {
+        let messages = vec![running(BASH_TOOL_NAME), running("glob")];
+        let (lines, _, spins) =
+            summary_line(&summarize_fold(&messages), &messages, false, 80, None);
 
         assert!(spins);
+        assert_eq!(line_text(&lines[0]), format!("glob (+1)> {HEADER}"));
+    }
+
+    #[test]
+    fn summary_shows_spinner_counts_and_the_running_tool() {
+        let messages = vec![tool(READ_TOOL_NAME, ToolStatus::Success), running("glob")];
+        let (lines, _, spins) =
+            summary_line(&summarize_fold(&messages), &messages, false, 80, None);
+        let text = line_text(&lines[0]);
+
+        assert!(spins);
+        assert_eq!(text, format!("1 read{DETAIL_SEPARATOR}glob> {HEADER}"));
+    }
+
+    #[test]
+    fn summary_shows_a_thought_over_a_running_tool() {
+        let messages = vec![
+            tool(READ_TOOL_NAME, ToolStatus::Success),
+            running(BASH_TOOL_NAME),
+        ];
+        let text = summary_of(&messages, Some(LIVE_THOUGHT));
+
+        assert_eq!(
+            text,
+            format!("1 read{DETAIL_SEPARATOR}thinking> {LIVE_THOUGHT}")
+        );
+    }
+
+    #[test]
+    fn summary_shows_a_thought_without_counts() {
+        let messages = vec![running(BASH_TOOL_NAME)];
+        let text = summary_of(&messages, Some(LIVE_THOUGHT));
+
+        assert_eq!(text, format!("thinking> {LIVE_THOUGHT}"));
+    }
+
+    #[test]
+    fn summary_counts_other_parallel_running_tools() {
+        let messages = vec![
+            running(READ_TOOL_NAME),
+            running(BASH_TOOL_NAME),
+            with_command(running(BASH_TOOL_NAME), COMMAND),
+        ];
+        let text = summary_of(&messages, None);
+
+        assert_eq!(text, format!("{BASH_TOOL_NAME} (+2)> {COMMAND}"));
+    }
+
+    #[test]
+    fn summary_omits_the_parallel_count_for_a_sole_tool() {
+        let text = summary_of(&[running("glob")], None);
+
+        assert_eq!(text, format!("glob> {HEADER}"));
+    }
+
+    #[test]
+    fn summary_shows_bash_the_raw_command() {
+        let messages = vec![with_command(running(BASH_TOOL_NAME), COMMAND)];
+        let text = summary_of(&messages, None);
+
+        assert_eq!(text, format!("{BASH_TOOL_NAME}> {COMMAND}"));
+    }
+
+    #[test]
+    fn summary_falls_back_to_the_header_without_a_raw_command() {
+        let messages = vec![running(BASH_TOOL_NAME)];
+        let text = summary_of(&messages, None);
+
+        assert_eq!(text, format!("{BASH_TOOL_NAME}> {HEADER}"));
+    }
+
+    #[test]
+    fn summary_keeps_a_bash_command_on_one_line() {
+        let command = "cargo\tbuild &&\n  cargo test";
+        let messages = vec![with_command(running(BASH_TOOL_NAME), command)];
+        let text = summary_of(&messages, None);
+
+        assert_eq!(text, format!("{BASH_TOOL_NAME}> cargo build &&"));
+    }
+
+    #[test]
+    fn summary_keeps_the_parallel_prefix_when_it_truncates() {
+        let messages = vec![
+            tool(READ_TOOL_NAME, ToolStatus::Success),
+            running(READ_TOOL_NAME),
+            running(BASH_TOOL_NAME),
+            with_command(running(BASH_TOOL_NAME), &COMMAND.repeat(3)),
+        ];
+        let (lines, ..) = summary_line(&summarize_fold(&messages), &messages, false, NARROW, None);
+        let text = line_text(&lines[0]);
+
+        assert_eq!(lines.len(), 1);
+        assert!(UnicodeWidthStr::width(text.as_str()) <= usize::from(NARROW));
+        assert!(
+            text.starts_with(&format!("1 read{DETAIL_SEPARATOR}{BASH_TOOL_NAME} (+2)> ")),
+            "{text}"
+        );
+        assert!(text.ends_with(ELLIPSIS), "{text}");
+    }
+
+    #[test]
+    fn summary_drops_the_counts_for_the_activity_on_a_narrow_row() {
+        let messages = vec![
+            tool(READ_TOOL_NAME, ToolStatus::Success),
+            running(BASH_TOOL_NAME),
+        ];
+        let (lines, ..) = summary_line(&summarize_fold(&messages), &messages, false, 20, None);
+
         assert_eq!(line_text(&lines[0]), format!("{BASH_TOOL_NAME}> {HEADER}"));
     }
 
     #[test]
-    fn summary_shows_spinner_and_counts_after_a_finish() {
+    fn summary_shows_no_detail_on_an_expanded_run() {
         let messages = vec![
             tool(READ_TOOL_NAME, ToolStatus::Success),
-            tool("glob", ToolStatus::InProgress),
+            running(BASH_TOOL_NAME),
         ];
-        let (lines, _, spins) = summary_line(&summarize_fold(&messages), &messages, false, 80);
-        let text = line_text(&lines[0]);
+        let (lines, gutter, spins) = summary_line(
+            &summarize_fold(&messages),
+            &messages,
+            true,
+            80,
+            Some(LIVE_THOUGHT),
+        );
 
-        assert!(spins);
-        assert!(text.contains("1 read"));
-        assert!(!text.contains("glob"));
+        assert_eq!(gutter.content, FOLD_EXPANDED_MARK);
+        assert!(!spins);
+        assert_eq!(line_text(&lines[0]), "1 read");
     }
 
     #[test]
@@ -522,7 +778,8 @@ mod tests {
             tool(BASH_TOOL_NAME, ToolStatus::Error),
             tool(READ_TOOL_NAME, ToolStatus::Success),
         ];
-        let (lines, gutter, spins) = summary_line(&summarize_fold(&messages), &messages, false, 80);
+        let (lines, gutter, spins) =
+            summary_line(&summarize_fold(&messages), &messages, false, 80, None);
 
         assert_eq!(gutter.content, TOOL_INDICATOR);
         assert_eq!(gutter.style, theme::current().tool_error);
@@ -535,7 +792,7 @@ mod tests {
         let mut messages = vec![tool(READ_TOOL_NAME, ToolStatus::Success)];
         messages[0].turn_usage = Some(USAGE.into());
 
-        let (lines, ..) = summary_line(&summarize_fold(&messages), &messages, false, 80);
+        let (lines, ..) = summary_line(&summarize_fold(&messages), &messages, false, 80, None);
         let text = line_text(&lines[0]);
 
         assert!(text.starts_with("1 read"));

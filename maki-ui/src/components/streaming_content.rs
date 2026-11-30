@@ -139,6 +139,18 @@ impl StreamingContent {
         thinking::line_count(self.typewriter.buffer())
     }
 
+    /// The latest non-empty line streamed, trimmed. Compact mode never draws
+    /// the typed rows, so this reads the full buffer: the revealed prefix
+    /// would stay empty until the thought flushes.
+    pub fn last_line(&self) -> Option<&str> {
+        self.typewriter
+            .buffer()
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+    }
+
     pub fn is_animating(&self) -> bool {
         self.typewriter.is_animating()
     }
@@ -602,6 +614,19 @@ mod tests {
             .collect();
         assert!(after.iter().any(|l| l.contains("new> ")));
         assert!(!after.iter().any(|l| l.contains("old> ")));
+    }
+
+    #[test_case("", None ; "empty")]
+    #[test_case("only line", Some("only line") ; "one_line")]
+    #[test_case("first\nsecond", Some("second") ; "latest_line")]
+    #[test_case("first\n  \n\t\n", Some("first") ; "blank_tail_lines")]
+    #[test_case("  padded  ", Some("padded") ; "trimmed")]
+    #[test_case("plan\n\nstep two\n \n", Some("step two") ; "multi_line_reasoning")]
+    fn last_line_is_the_latest_non_empty_one(text: &str, expected: Option<&str>) {
+        let style = Style::default();
+        let mut sc = StreamingContent::new("", style, style, INSTANT);
+        sc.push(text);
+        assert_eq!(sc.last_line(), expected);
     }
 
     #[test]
