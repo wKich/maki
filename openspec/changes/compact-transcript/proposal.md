@@ -16,8 +16,12 @@ or token usage; it makes the existing transcript readable.
 - Add an opt-in compact transcript mode. In compact mode, every maximal run of
   `Thinking` and `Tool` messages folds into one summary segment:
   `● 3 thoughts, 8 reads, 12 tools`.
-- Runs end at user messages, assistant text, notices, compaction, errors, done
-  messages, `question` tool calls, and moved/background `task` rows.
+- Runs end at user messages, assistant text, notices that are not background
+  task results, compaction, errors, done messages, `question` tool calls, and
+  moved/background `task` rows.
+- A notice that reports how a background task ended folds into the run it
+  closes. A run with no preceding activity keeps the notice as its own row, and
+  the next activity starts a new run.
 - The summary counts finished work only: commands (`bash`), edits (write/edit
   family), thoughts, reads (`read`), tools (everything else), and distinct loaded
   instruction files. Zero categories are omitted.

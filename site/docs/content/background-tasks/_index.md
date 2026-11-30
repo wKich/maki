@@ -122,6 +122,8 @@ A finished task reaches the model as a message that starts with `Background bash
 ● Background bash finished: Run the test suite
 ```
 
+Compact mode folds this line into the activity run it ends. Expanding the run shows it again.
+
 An idle chat wakes up when the message arrives. A working model gets it after the current round of tool results, so a build result can change its next step without an extra request.
 
 ## Let the model start tasks
