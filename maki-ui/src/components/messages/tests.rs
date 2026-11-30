@@ -3971,6 +3971,78 @@ fn a_moved_bash_stays_in_the_run_and_counts_once_it_ends() {
     );
 }
 
+fn task_notice(text: &str) -> DisplayMessage {
+    let mut notice = DisplayMessage::new(DisplayRole::Notice, text.into());
+    notice.task_end = Some(BackgroundOutcome::Done);
+    notice
+}
+
+#[test]
+fn a_background_finish_notice_folds_into_the_run_it_closes() {
+    let mut panel = compact_panel();
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_done(done("t1"));
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    panel.push(task_notice(NOTICE_TEXT));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    assert_eq!(panel.folds.len(), 1);
+    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
+    assert!(!buffer_text(&terminal).contains(NOTICE_TEXT));
+    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "1 command");
+
+    panel.toggle_fold(0);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&terminal).contains(NOTICE_TEXT));
+}
+
+#[test]
+fn a_background_finish_notice_without_a_run_keeps_its_row() {
+    let mut panel = compact_panel();
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, "answer".into()));
+    panel.push(task_notice(NOTICE_TEXT));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    assert!(panel.folds.is_empty());
+    assert!(buffer_text(&terminal).contains(NOTICE_TEXT));
+}
+
+#[test]
+fn a_live_thought_after_a_task_notice_opens_a_new_run() {
+    let mut panel = compact_panel();
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_done(done("t1"));
+    panel.push(task_notice(NOTICE_TEXT));
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    panel.thinking_delta(LIVE_REASONING);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
+    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "1 command");
+    assert_eq!(segment_text(&panel, panel.cache.len() - 1), "1 thought");
+    assert!(!buffer_text(&terminal).contains(LIVE_REASONING));
+
+    panel.text_delta("");
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    assert_eq!(panel.folds.len(), 2);
+    assert_eq!((panel.folds[1].first_msg, panel.folds[1].end_msg), (2, 3));
+}
+
+#[test]
+fn a_plain_notice_still_keeps_its_row_in_compact_mode() {
+    let mut panel = compact_panel();
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_done(done("t1"));
+    panel.push(DisplayMessage::new(DisplayRole::Notice, NOTICE_TEXT.into()));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 1));
+    assert!(buffer_text(&terminal).contains(NOTICE_TEXT));
+}
+
 #[test]
 fn a_collapsed_fold_extension_keeps_its_new_rows_hidden() {
     let mut panel = compact_panel();

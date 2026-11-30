@@ -55,9 +55,11 @@ The summary SHALL stand in the same position as the run it replaces.
 
 ### Requirement: Visible messages bound runs
 
-User messages, assistant text, notices, compaction notices, errors, done
-messages, `question` tool calls, and moved or background `task` rows SHALL remain
-visible in compact mode and SHALL end the current activity run.
+User messages, assistant text, notices other than background task results,
+compaction notices, errors, done messages, `question` tool calls, and moved or
+background `task` rows SHALL remain visible in compact mode and SHALL end the
+current activity run. A notice that reports how a background task ended SHALL
+fold into the activity run that precedes it.
 
 #### Scenario: Assistant text splits batches
 - **WHEN** a tool batch, assistant text, and another tool batch occur in one turn
@@ -67,6 +69,21 @@ visible in compact mode and SHALL end the current activity run.
 - **WHEN** a notice such as a compaction result appears between tool calls
 - **THEN** the notice stays visible and the tools on either side render in
   separate summary rows
+
+#### Scenario: Background task result joins its run
+- **WHEN** a notice such as `Background bash finished: ...` appears right after
+  tool activity
+- **THEN** it folds into that run's summary, the summary keeps the run's counts,
+  and expanding the run shows the notice again
+
+#### Scenario: Background task result without a run keeps its row
+- **WHEN** a background task result notice appears after assistant text or
+  before any activity
+- **THEN** the notice keeps its own row
+
+#### Scenario: The next activity starts a new run
+- **WHEN** tools run after a background task result notice
+- **THEN** they render in a new summary row, not the one the notice closed
 
 #### Scenario: Question stays visible
 - **WHEN** the agent calls the `question` tool
