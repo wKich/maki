@@ -66,6 +66,10 @@ const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.7;
+/// Thought text rewrites the live summary at most this often. The spinner
+/// cadence is faster, so the trailing change still lands on a later tick.
+const LIVE_DETAIL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// What a click in the transcript asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
@@ -140,6 +144,9 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
+    /// Set when thought text arrived too soon to rebuild the live summary.
+    detail_dirty: bool,
+    detail_refreshed_at: Instant,
 }
 
 impl MessagesPanel {
@@ -194,6 +201,8 @@ impl MessagesPanel {
             session_id: None,
             task_id: None,
             live_start: 0,
+            detail_dirty: false,
+            detail_refreshed_at: Instant::now(),
         }
     }
 
@@ -299,8 +308,13 @@ impl MessagesPanel {
     pub fn thinking_delta(&mut self, text: &str) {
         let started = self.streaming_thinking.is_empty();
         self.streaming_thinking.push(text);
-        if started && let Some(key) = self.contiguous_fold_key() {
+        let Some(key) = self.contiguous_fold_key() else {
+            return;
+        };
+        if started || self.detail_refreshed_at.elapsed() >= LIVE_DETAIL_INTERVAL {
             self.rebuild_fold_summary(key);
+        } else {
+            self.detail_dirty = true;
         }
     }
 
@@ -1089,6 +1103,13 @@ impl MessagesPanel {
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
         let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
+        if self.detail_dirty && self.detail_refreshed_at.elapsed() >= LIVE_DETAIL_INTERVAL {
+            self.detail_dirty = false;
+            if let Some(key) = self.contiguous_fold_key() {
+                self.rebuild_fold_summary(key);
+                dirty = Dirty::YES;
+            }
+        }
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1202,6 +1223,9 @@ impl MessagesPanel {
             );
         }
         self.rebuild_line_cache();
+        if needs_reflow {
+            self.rebuild_summaries();
+        }
         self.rebuild_live_segments(width);
         // After the live segments, so a summary that `rebuild_live_segments`
         // just pushed gets the current spinner frame instead of frame zero.
@@ -1351,7 +1375,9 @@ impl MessagesPanel {
             live_thought: true,
             ..fold::FoldSummary::default()
         };
-        let (lines, gutter, spins) = fold::summary_line(&summary, &[], false, body_width(width));
+        let thought = self.streaming_thinking.last_line();
+        let (lines, gutter, spins) =
+            fold::summary_line(&summary, &[], false, body_width(width), thought);
         self.cache.push_spacer_if_needed();
         self.cache
             .push(Segment::summary(None, lines, gutter, spins));
@@ -1918,25 +1944,43 @@ impl MessagesPanel {
         self.live_start = self.cache.len();
     }
 
+    /// A new width re-fits every summary: the counts and the live detail are
+    /// cut when they are built, not when they are drawn.
+    fn rebuild_summaries(&mut self) {
+        for i in 0..self.folds.len() {
+            let key = self.folds[i].first_msg;
+            self.rebuild_fold_summary(key);
+        }
+    }
+
     fn rebuild_fold_summary(&mut self, key: usize) {
         let Some(fold_index) = self.folds.iter().position(|fold| fold.first_msg == key) else {
             return;
         };
+        let live = self.contiguous_fold_key() == Some(key);
+        if live {
+            self.detail_dirty = false;
+            self.detail_refreshed_at = Instant::now();
+        }
         let (lines, gutter, spins, summary_seg) = {
             let fold = &self.folds[fold_index];
             let end = fold.end_msg.min(self.messages.len());
             let messages = &self.messages[fold.first_msg..end];
             let mut summary = fold::summarize_fold(messages);
-            if self.contiguous_fold_key() == Some(key) && !self.streaming_thinking.is_empty() {
+            let thought = if live && !self.streaming_thinking.is_empty() {
                 summary.thoughts += 1;
                 summary.finished += 1;
                 summary.live_thought = true;
-            }
+                self.streaming_thinking.last_line()
+            } else {
+                None
+            };
             let (lines, gutter, spins) = fold::summary_line(
                 &summary,
                 messages,
                 self.expanded_folds.contains(&key),
                 body_width(self.viewport_width),
+                thought,
             );
             (lines, gutter, spins, fold.summary_seg)
         };

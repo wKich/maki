@@ -28,7 +28,7 @@
             "detail": "past 100% is billed (PAYG)",
             "label": "Monthly Vibe Code allowance",
             "percentage": 42,
-            "reset_at": 1796083200000
+            "reset_at": "<next-utc-midnight>"
           }
         ],
         "plan": "vibe-code-pro"

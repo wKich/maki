@@ -44,12 +44,14 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::OpenSession;
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
 
 pub(crate) const CHEVRON: &str = "❯ ";
+pub(crate) const ELLIPSIS: &str = "…";
 
 pub(crate) fn chevron_span() -> ratatui::text::Span<'static> {
     ratatui::text::Span::styled(CHEVRON, crate::theme::current().tool_dim)
@@ -70,6 +72,40 @@ pub(crate) fn painted_width(spans: &[Span]) -> usize {
         .flat_map(|span| span.styled_graphemes(Style::default()))
         .map(|grapheme| usize::from(grapheme.symbol.cell_width()))
         .sum()
+}
+
+/// {spans} cut to {width} columns, ending in an ellipsis when anything had to
+/// go. One line in, one line out: callers reserve a row per line and cannot
+/// afford the wrap a second one would cost.
+pub(crate) fn fit(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    if spans.iter().map(|s| s.content.width()).sum::<usize>() <= width {
+        return Line::from(spans);
+    }
+    let budget = width.saturating_sub(ELLIPSIS.width());
+    let mut used = 0;
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        let span_width = span.content.width();
+        if used + span_width <= budget {
+            used += span_width;
+            out.push(span);
+            continue;
+        }
+        let mut cut = String::with_capacity(span.content.len());
+        for ch in span.content.chars() {
+            let char_width = ch.width().unwrap_or(0);
+            if used + char_width > budget {
+                break;
+            }
+            used += char_width;
+            cut.push(ch);
+        }
+        out.push(Span::styled(cut, span.style));
+        break;
+    }
+    let style = out.last().map_or_default(|span| span.style);
+    out.push(Span::styled(ELLIPSIS, style));
+    Line::from(out)
 }
 
 /// Lays {text} out as a field line after {prefix}, the char at {cursor_byte}
