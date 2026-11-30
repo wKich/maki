@@ -37,7 +37,8 @@ is a startup-only density setting like `ui.thinking_lines` and
 **Non-Goals:**
 
 - Medium/High verbosity levels, exploration groups, or grouped read rows.
-- Folding assistant text, notices, questions, or background task rows.
+- Folding assistant text, notices other than background task results, questions,
+  or background task rows.
 - Lazy Lua snapshot restore for folded tools.
 - Exact hidden-row targeting from search in the first cut.
 - A `/transcript` command, saved transcript-mode state, or per-session mode.
@@ -75,8 +76,12 @@ Fold {
 
 Foldability: `Thinking` messages and `Tool` messages whose name is not `question`.
 A `task` row that moved to the background stays a boundary, as the spec requires;
-every other moved row folds. A fold is a maximal contiguous run of foldable
-messages. Everything else is a boundary and renders normally, matching the spec.
+every other moved row folds. A notice that reports how a background task ended
+(`DisplayMessage.task_end.is_some()`) belongs to the activity that ran before it:
+it folds into that run and the next activity opens a new run. A task notice with
+no open run keeps its row, like any other notice. Otherwise a fold is a maximal
+contiguous run of foldable messages. Everything else is a boundary and renders
+normally, matching the spec.
 
 ### Cache integration
 
@@ -86,6 +91,9 @@ including hidden ones. In compact mode the incremental loop differs:
 - A foldable message that extends the last fold updates that fold. If the fold is
   collapsed, only the summary segment is rebuilt. If expanded, the message gets a
   normal segment.
+- A task notice appended right after a fold closes it: the incremental path hands
+  the notice to the fold instead of opening a row, and the next foldable message
+  opens a new fold rather than extending the closed one.
 - A new fold pushes one summary segment, or normal message segments when expanded.
 - Hidden messages get no segment, no spacer, and no reserved instruction segments.
 - A boundary message closes the open fold and pushes its normal segment.
@@ -123,8 +131,9 @@ segment-based scroll position stays on the summary. A new
 
 Only tools whose status is no longer `InProgress` count. A moved call reads its
 badge instead: no outcome yet counts as running, and a failed outcome marks the
-run failed. Categories are emitted in that fixed order with correct singular/plural
-forms; zero categories are omitted.
+run failed. A background task result notice adds no count of its own, because the
+moved call it reports on already does. Categories are emitted in that fixed order
+with correct singular/plural forms; zero categories are omitted.
 
 The summary is a normal `Segment` with one line built from the marker, counts, and
 optional right-aligned turn usage. It takes the tool row background (`tool_bg`),

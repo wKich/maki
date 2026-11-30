@@ -11,6 +11,7 @@
 - [x] 2.2 Add `summarize_fold` with command/edit/thought/read/tool/instruction categories, finished-only counting, distinct instruction paths, and correct singular/plural forms; verify table tests for mixed, singular, running, and duplicate-instruction cases
 - [x] 2.3 Add the summary line builder with maki's green dot, `−`, a red dot, busy status, right-aligned turn usage, and the tool row background; verify rendered tests for collapsed, expanded, running-before-finish, error, usage, and background cases
 - [x] 2.4 Add `Segment.fold` and make a summary segment identifiable as clickable and searchable; verify the segment carries the fold key while normal segments do not
+- [x] 2.5 Fold a background task result notice into the run it closes and keep its row when no run precedes it; verify `fold_plan` and panel tests cover done, repeated, and post-text notices
 
 ## 3. Cache integration and live updates
 
@@ -20,6 +21,7 @@
 - [x] 3.4 Invalidate from the fold start when a folded tool gains a background badge or a boundary changes; verify a moved task splits the run and stays visible
 - [x] 3.5 Clear fold and expansion state on `load_messages`/`replace`; verify reloaded sessions fold correctly and a default panel keeps today's segments
 - [x] 3.6 Fold a streaming thought into its run's summary instead of drawing a separate reasoning block, keeping raw rows only in full mode or an expanded run; verify the summary live-updates, the live row disappears, and a reset drops the live marker
+- [x] 3.7 Close the last fold over task notices appended in the incremental path and open a new fold for the next activity; verify a notice pushed after a rendered run stays hidden and a following or streaming thought opens a new summary
 
 ## 4. Expansion, collapse, and scroll
 
