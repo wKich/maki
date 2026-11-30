@@ -53,18 +53,33 @@ pub(super) fn is_foldable(msg: &DisplayMessage) -> bool {
     }
 }
 
-/// The maximal contiguous runs of foldable messages, empty in full mode.
+/// A notice that reports how a background task ended. It closes the run it
+/// follows instead of being a boundary of its own.
+pub(super) fn is_task_notice(msg: &DisplayMessage) -> bool {
+    matches!(&msg.role, DisplayRole::Notice) && msg.task_end.is_some()
+}
+
+/// The maximal contiguous runs of foldable messages, each with the task
+/// notices that close it. Empty in full mode.
 pub(super) fn fold_plan(messages: &[DisplayMessage], compact: bool) -> Vec<Range<usize>> {
     let mut runs = Vec::new();
     if !compact {
         return runs;
     }
     let mut start = None;
+    let mut closed = false;
     for (i, msg) in messages.iter().enumerate() {
         if is_foldable(msg) {
+            if closed && let Some(from) = start.take() {
+                runs.push(from..i);
+            }
             start.get_or_insert(i);
+            closed = false;
+        } else if is_task_notice(msg) {
+            closed = start.is_some();
         } else if let Some(from) = start.take() {
             runs.push(from..i);
+            closed = false;
         }
     }
     if let Some(from) = start {
@@ -218,6 +233,7 @@ mod tests {
         Assistant,
         User,
         Notice,
+        TaskNotice,
     }
 
     fn message(kind: Kind) -> DisplayMessage {
@@ -262,6 +278,11 @@ mod tests {
             Kind::Assistant => DisplayMessage::new(DisplayRole::Assistant, String::from("answer")),
             Kind::User => DisplayMessage::new(DisplayRole::User, String::from("prompt")),
             Kind::Notice => DisplayMessage::new(DisplayRole::Notice, String::from("notice")),
+            Kind::TaskNotice => {
+                let mut msg = DisplayMessage::new(DisplayRole::Notice, String::from("notice"));
+                msg.task_end = Some(BackgroundOutcome::Done);
+                msg
+            }
         };
         if matches!(
             kind,
@@ -312,6 +333,11 @@ mod tests {
     #[test_case(&[Kind::Assistant, Kind::Tool], &[(1, 2)] ; "assistant_text_bounds_a_run")]
     #[test_case(&[Kind::User, Kind::Tool], &[(1, 2)] ; "user_message_bounds_a_run")]
     #[test_case(&[Kind::Tool, Kind::Notice, Kind::Tool], &[(0, 1), (2, 3)] ; "notice_splits_the_run")]
+    #[test_case(&[Kind::Tool, Kind::TaskNotice, Kind::Tool], &[(0, 2), (2, 3)] ; "a_task_notice_closes_the_run_it_follows")]
+    #[test_case(&[Kind::Tool, Kind::TaskNotice, Kind::TaskNotice], &[(0, 3)] ; "consecutive_task_notices_join_the_run")]
+    #[test_case(&[Kind::Tool, Kind::TaskNotice, Kind::TaskNotice, Kind::Tool], &[(0, 3), (3, 4)] ; "a_task_notice_still_splits_from_the_next_run")]
+    #[test_case(&[Kind::TaskNotice, Kind::Tool], &[(1, 2)] ; "a_task_notice_without_a_run_keeps_its_row")]
+    #[test_case(&[Kind::Tool, Kind::Notice, Kind::TaskNotice], &[(0, 1)] ; "a_plain_notice_leaves_the_task_notice_visible")]
     #[test_case(&[Kind::Tool, Kind::Question, Kind::Tool], &[(0, 1), (2, 3)] ; "question_stays_visible_and_splits")]
     #[test_case(&[Kind::Tool, Kind::Background, Kind::Tool], &[(0, 3)] ; "a_moved_bash_folds_into_the_run")]
     #[test_case(&[Kind::Tool, Kind::BackgroundTask, Kind::Tool], &[(0, 1), (2, 3)] ; "a_moved_task_stays_visible_and_splits")]

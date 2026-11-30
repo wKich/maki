@@ -1278,7 +1278,7 @@ pub struct UiConfig {
 
     #[config(
         default = false,
-        desc = "Compact transcript: fold runs of thinking and tool calls into one activity summary. Off shows every row; click a summary to expand it"
+        desc = "Compact transcript: fold runs of thinking, tool calls, and background task results into one activity summary. Off shows every row; click a summary to expand it"
     )]
     pub compact_transcript: bool,
 

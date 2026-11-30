@@ -1329,12 +1329,13 @@ impl MessagesPanel {
     }
 
     /// The fold the streaming thought would join once it flushes into a
-    /// message, which is the last run only while it still reaches the end.
+    /// message, which is the last run only while it still takes new work: it
+    /// must reach the end and not be closed by a task notice.
     fn contiguous_fold_key(&self) -> Option<usize> {
-        self.folds
-            .last()
-            .filter(|fold| fold.end_msg == self.messages.len())
-            .map(|fold| fold.first_msg)
+        let fold = self.folds.last()?;
+        let last = self.messages.last()?;
+        (fold.end_msg == self.messages.len() && !fold::is_task_notice(last))
+            .then_some(fold.first_msg)
     }
 
     fn live_thought_spins(&self) -> bool {
@@ -1926,10 +1927,7 @@ impl MessagesPanel {
             let end = fold.end_msg.min(self.messages.len());
             let messages = &self.messages[fold.first_msg..end];
             let mut summary = fold::summarize_fold(messages);
-            if fold_index + 1 == self.folds.len()
-                && fold.end_msg == self.messages.len()
-                && !self.streaming_thinking.is_empty()
-            {
+            if self.contiguous_fold_key() == Some(key) && !self.streaming_thinking.is_empty() {
                 summary.thoughts += 1;
                 summary.finished += 1;
                 summary.live_thought = true;
@@ -1963,6 +1961,7 @@ impl MessagesPanel {
     }
 
     fn rebuild_compact(&mut self, start: usize) {
+        let start = self.close_last_fold_with_task_notices(start);
         let mut plans = fold::fold_plan(&self.messages[start..], self.compact);
         for plan in &mut plans {
             plan.start += start;
@@ -1972,7 +1971,12 @@ impl MessagesPanel {
         let mut i = start;
         if let Some(first) = plans.first()
             && first.start == start
-            && self.folds.last().is_some_and(|fold| fold.end_msg == start)
+            && self.folds.last().is_some_and(|fold| {
+                fold.end_msg == start
+                    && !self.messages[..start]
+                        .last()
+                        .is_some_and(fold::is_task_notice)
+            })
         {
             let end = first.end;
             let key = self.folds.last().unwrap().first_msg;
@@ -1996,6 +2000,23 @@ impl MessagesPanel {
                 i += 1;
             }
         }
+    }
+
+    /// A task notice appended right after a fold closes it, so the incremental
+    /// build must hand it to that fold instead of opening a row of its own.
+    fn close_last_fold_with_task_notices(&mut self, mut start: usize) -> usize {
+        while self.folds.last().is_some_and(|fold| fold.end_msg == start)
+            && self.messages.get(start).is_some_and(fold::is_task_notice)
+        {
+            let key = self.folds.last().unwrap().first_msg;
+            self.folds.last_mut().unwrap().end_msg = start + 1;
+            self.rebuild_fold_summary(key);
+            if self.expanded_folds.contains(&key) {
+                self.push_message_segment(start);
+            }
+            start += 1;
+        }
+        start
     }
 
     fn open_fold(&mut self, plan: Range<usize>) {
