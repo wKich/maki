@@ -1,6 +1,6 @@
 use crate::components::form::{render_form, selected_prefix};
-use crate::components::hint_line;
 use crate::components::keybindings::key;
+use crate::components::{fit, hint_line};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -9,7 +9,6 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const FORM_LABEL: &str = " Plan complete ";
 
@@ -60,8 +59,6 @@ const MAX_VISIBLE_ROWS: usize = 8;
 /// a plugin's description lines up with the built-in ones without knowing this
 /// exists.
 const DESC_GUTTER: &str = "  ";
-/// What a row too wide for the box ends with, so a cut label reads as cut.
-const ELLIPSIS: &str = "…";
 
 pub fn builtin_rows() -> Vec<PlanFormRow> {
     BUILTIN_ROWS
@@ -330,44 +327,12 @@ impl PlanForm {
     }
 }
 
-/// {spans} cut to {width} columns, ending in an ellipsis when anything had to
-/// go. One line in, one line out: the form reserves a row per menu entry and
-/// cannot afford a second.
-fn fit(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
-    if spans.iter().map(|s| s.content.width()).sum::<usize>() <= width {
-        return Line::from(spans);
-    }
-    let budget = width.saturating_sub(ELLIPSIS.width());
-    let mut used = 0;
-    let mut out = Vec::with_capacity(spans.len());
-    for span in spans {
-        let span_width = span.content.width();
-        if used + span_width <= budget {
-            used += span_width;
-            out.push(span);
-            continue;
-        }
-        let mut cut = String::with_capacity(span.content.len());
-        for ch in span.content.chars() {
-            let char_width = ch.width().unwrap_or(0);
-            if used + char_width > budget {
-                break;
-            }
-            used += char_width;
-            cut.push(ch);
-        }
-        out.push(Span::styled(cut, span.style));
-        break;
-    }
-    out.push(Span::raw(ELLIPSIS));
-    Line::from(out)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::components::ELLIPSIS;
     use crate::components::key;
     use test_case::test_case;
 
