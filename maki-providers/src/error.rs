@@ -129,6 +129,12 @@ pub enum AgentError {
     },
     #[error("{message}")]
     Config { message: String },
+    /// The provider has no credentials: the ordinary state of one the user
+    /// never signed into, not a failure. It projects to
+    /// [`ErrorProjection::Config`], so everything that acts on a config error
+    /// acts on this the same way; only the level it is logged at differs.
+    #[error("{message}")]
+    NotConfigured { message: String },
     #[error("tool error in {tool}: {message}")]
     Tool { tool: String, message: String },
     #[error(transparent)]
@@ -200,7 +206,7 @@ impl AgentError {
                 thinking_unbound: self.is_thinking_unbound(),
                 retry_refused: *retry_refused,
             },
-            Self::Config { .. } => ErrorProjection::Config,
+            Self::Config { .. } | Self::NotConfigured { .. } => ErrorProjection::Config,
             Self::Tool { .. } => ErrorProjection::Tool,
             Self::Io(e) => ErrorProjection::Io(e.kind()),
             Self::Http(e) => ErrorProjection::Http {
@@ -255,6 +261,7 @@ impl AgentError {
             Self::Timeout { .. } => Some(RetryKind::Timeout),
             Self::Api { .. }
             | Self::Config { .. }
+            | Self::NotConfigured { .. }
             | Self::Tool { .. }
             | Self::Channel
             | Self::Json(_)
@@ -433,7 +440,7 @@ impl AgentError {
             return error.message;
         }
         match self {
-            Self::Config { message } => message.clone(),
+            Self::Config { message } | Self::NotConfigured { message } => message.clone(),
             Self::Api {
                 status: 429,
                 retry_refused: false,
