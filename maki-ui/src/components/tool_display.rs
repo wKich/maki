@@ -48,7 +48,7 @@ const BACKGROUND_LOST_LABEL: &str = "lost";
 const RIGHT_INFO_GAP: &str = "  ";
 const ASSISTANT_LABEL: &str = "maki> ";
 const USER_LABEL: &str = "you> ";
-const THINKING_LABEL: &str = "thinking> ";
+pub(crate) const THINKING_LABEL: &str = "thinking> ";
 pub(crate) const SPINNER_STYLE_NAME: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
 
@@ -251,6 +251,12 @@ fn spans_width(spans: &[Span]) -> usize {
         .iter()
         .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
         .sum()
+}
+
+/// The columns [`append_right_info`] needs for {usage} alone: its text, the
+/// space that keeps it off the body and the row's right margin.
+pub fn usage_columns(usage: Option<&str>) -> usize {
+    usage.map_or(0, |text| UnicodeWidthStr::width(text) + 2)
 }
 
 /// Right-aligns the hint, usage and timestamp on the header line. Whole
@@ -935,16 +941,6 @@ fn header_search_text(tool: &str, header: &str, annotation: Option<&str>) -> Str
         Some(ann) => format!("{prefix}{header} ({ann})"),
         None => format!("{prefix}{header}"),
     }
-}
-
-/// The first row's text, for a summary standing in for this tool.
-pub fn header_label(msg: &DisplayMessage) -> Option<String> {
-    let tool = msg.role.tool_name()?;
-    let header = msg
-        .text
-        .split_once('\n')
-        .map_or(msg.text.as_str(), |(h, _)| h);
-    Some(format!("{}{header}", header_prefix(tool, header)))
 }
 
 fn push_section(out: &mut String, text: &str) {
