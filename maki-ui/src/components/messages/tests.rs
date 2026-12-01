@@ -2975,11 +2975,20 @@ fn row_of(terminal: &ratatui::Terminal<TestBackend>, text: &str) -> u16 {
 fn style_of(terminal: &ratatui::Terminal<TestBackend>, text: &str) -> Style {
     let buf = terminal.backend().buffer();
     let y = row_of(terminal, text);
-    let row: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol()))
-        .collect();
-    let col = row.find(text).expect("row_of found the text");
-    buf.cell((col as u16, y)).unwrap().style()
+    let mut row = String::new();
+    let mut starts = Vec::with_capacity(usize::from(buf.area.width));
+    for x in 0..buf.area.width {
+        starts.push((row.len(), x));
+        row.push_str(buf.cell((x, y)).unwrap().symbol());
+    }
+    let byte = row.find(text).expect("row_of found the text");
+    let col = starts
+        .iter()
+        .rev()
+        .find(|(start, _)| *start <= byte)
+        .unwrap()
+        .1;
+    buf.cell((col, y)).unwrap().style()
 }
 
 const USER_BG_THEME: &str = r##"
@@ -3692,16 +3701,11 @@ fn click_segment(panel: &mut MessagesPanel, seg: usize) -> ClickOutcome {
 }
 
 const LIVE_REASONING: &str = "live reasoning that must stay folded";
-const LONG_THOUGHT: &str =
-    "a line of reasoning long enough to need far more room than the summary row can give it";
-const DETAIL_HELD_OFF: Duration = Duration::from_millis(500);
+const LONG_COMMAND: &str = "cargo test --workspace --all-targets -- --nocapture --test-threads=1";
 
-fn hold_detail_refresh(panel: &mut MessagesPanel) {
-    panel.detail_refreshed_at = Instant::now() + DETAIL_HELD_OFF;
-}
-
-fn due_detail_refresh(panel: &mut MessagesPanel) {
-    panel.detail_refreshed_at = Instant::now() - DETAIL_HELD_OFF;
+fn with_command(mut event: ToolStartEvent, command: &str) -> ToolStartEvent {
+    event.raw_input = Some(serde_json::json!({ "command": command }));
+    event
 }
 
 #[test]
@@ -3758,10 +3762,12 @@ fn compact_streaming_thinking_joins_the_open_run_summary() {
 
     assert_eq!(
         segment_text(&panel, summary_seg(&panel, 0)),
-        format!("1 command, 1 thought · thinking> {LIVE_REASONING}")
+        "1 command, 1 thought"
     );
-    assert!(text.contains(LIVE_REASONING), "{text}");
-    assert!(text.contains(thinking_style().label), "{text}");
+    assert!(
+        !text.contains(LIVE_REASONING),
+        "a streaming thought never draws its text: {text}"
+    );
 }
 
 #[test]
@@ -3773,11 +3779,8 @@ fn compact_streaming_thinking_opens_the_summary_row() {
     let summary = panel.cache.len() - 1;
 
     assert_eq!(panel.cache.get(summary).unwrap().fold, None);
-    assert_eq!(
-        segment_text(&panel, summary),
-        format!("1 thought · thinking> {LIVE_REASONING}")
-    );
-    assert!(buffer_text(&terminal).contains(LIVE_REASONING));
+    assert_eq!(segment_text(&panel, summary), "1 thought");
+    assert!(!buffer_text(&terminal).contains(LIVE_REASONING));
 
     panel.text_delta("");
     panel.streaming_text.set_buffer("answer");
@@ -3828,7 +3831,7 @@ fn compact_stream_reset_drops_the_live_thought_from_the_summary() {
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     assert_eq!(
         segment_text(&panel, summary_seg(&panel, 0)),
-        format!("1 command, 1 thought · thinking> {LIVE_REASONING}")
+        "1 command, 1 thought"
     );
 
     panel.stream_reset();
@@ -4039,11 +4042,8 @@ fn a_live_thought_after_a_task_notice_opens_a_new_run() {
 
     assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
     assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "1 command");
-    assert_eq!(
-        segment_text(&panel, panel.cache.len() - 1),
-        format!("1 thought · thinking> {LIVE_REASONING}")
-    );
-    assert!(buffer_text(&terminal).contains(LIVE_REASONING));
+    assert_eq!(segment_text(&panel, panel.cache.len() - 1), "1 thought");
+    assert!(!buffer_text(&terminal).contains(LIVE_REASONING));
 
     panel.text_delta("");
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
@@ -4195,18 +4195,19 @@ fn marker_style(panel: &MessagesPanel) -> ratatui::style::Style {
 }
 
 #[test]
-fn compact_summary_text_is_dim_while_the_marker_keeps_its_color() {
+fn compact_summary_counts_and_prefix_are_bright_while_the_detail_is_dim() {
     let palette = crate::theme::current();
     let mut panel = compact_panel();
     panel.tool_start(start("t1", BASH_TOOL_NAME));
 
     let running = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(style_of(&running, "bash> t1").fg, palette.tool_dim.fg);
+    assert_eq!(style_of(&running, "bash> ").fg, palette.tool.fg);
+    assert_eq!(style_of(&running, "t1").fg, palette.tool_dim.fg);
     assert_eq!(marker_style(&panel), palette.spinner);
 
     panel.tool_done(done("t1"));
     let settled = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(style_of(&settled, "1 command").fg, palette.tool_dim.fg);
+    assert_eq!(style_of(&settled, "1 command").fg, palette.tool.fg);
     assert_eq!(marker_style(&panel), palette.tool_success);
 
     panel.tool_start(start("t2", BASH_TOOL_NAME));
@@ -4215,7 +4216,7 @@ fn compact_summary_text_is_dim_while_the_marker_keeps_its_color() {
         ..done("t2")
     });
     let failed = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(style_of(&failed, "2 commands").fg, palette.tool_dim.fg);
+    assert_eq!(style_of(&failed, "2 commands").fg, palette.tool.fg);
     assert_eq!(marker_style(&panel), palette.tool_error);
 }
 
@@ -4224,8 +4225,7 @@ fn a_long_live_detail_keeps_the_summary_on_one_row() {
     let mut panel = compact_panel();
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(done("t1"));
-    panel.tool_start(start("t2", "read"));
-    panel.thinking_delta(LONG_THOUGHT);
+    panel.tool_start(with_command(start("t2", BASH_TOOL_NAME), LONG_COMMAND));
     let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     let summary = summary_seg(&panel, 0);
     let text = segment_text(&panel, summary);
@@ -4238,12 +4238,9 @@ fn a_long_live_detail_keeps_the_summary_on_one_row() {
             .text_height(VIEW_WIDTH - 1),
         1
     );
-    assert!(
-        text.starts_with("1 command, 1 thought · thinking> "),
-        "{text}"
-    );
+    assert!(text.starts_with("1 command · bash> "), "{text}");
     assert!(text.ends_with(ELLIPSIS), "{text}");
-    assert!(!buffer_text(&terminal).contains(LONG_THOUGHT), "{text}");
+    assert!(!buffer_text(&terminal).contains(LONG_COMMAND), "{text}");
 }
 
 #[test]
@@ -4276,49 +4273,10 @@ fn expanding_a_busy_run_drops_the_detail_and_shows_its_rows() {
 }
 
 #[test]
-fn compact_thought_detail_is_throttled_with_a_trailing_refresh() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    panel.thinking_delta("first line");
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 thought · thinking> first line"
-    );
-
-    hold_detail_refresh(&mut panel);
-    panel.thinking_delta("\nsecond line");
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 thought · thinking> first line",
-        "a delta inside the interval must not rebuild the summary"
-    );
-    assert_eq!(panel.tick(), Dirty::NO, "{QUIET}");
-
-    due_detail_refresh(&mut panel);
-    assert_eq!(panel.tick(), Dirty::YES, "{OWED}");
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 thought · thinking> second line"
-    );
-
-    due_detail_refresh(&mut panel);
-    panel.thinking_delta("\nthird line");
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 thought · thinking> third line",
-        "a delta after the interval refreshes at once"
-    );
-}
-
-#[test]
 fn compact_tool_and_background_events_refresh_the_detail_at_once() {
     let mut panel = compact_panel();
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    hold_detail_refresh(&mut panel);
 
     panel.tool_start(start("t2", "read"));
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
@@ -4344,19 +4302,19 @@ fn compact_tool_and_background_events_refresh_the_detail_at_once() {
 }
 
 #[test]
-fn compact_flush_and_reset_drop_the_thought_detail_at_once() {
+fn compact_live_thought_only_changes_the_counts() {
     let mut panel = compact_panel();
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(done("t1"));
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    hold_detail_refresh(&mut panel);
 
     panel.thinking_delta("still thinking");
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     assert_eq!(
         segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command, 1 thought · thinking> still thinking"
+        "1 command, 1 thought"
     );
+    assert!(!buffer_text(&terminal).contains("still thinking"));
 
     panel.text_delta("answer");
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
@@ -4382,13 +4340,11 @@ fn a_narrower_pane_refits_the_detail_at_once() {
     let mut panel = compact_panel();
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(done("t1"));
-    panel.tool_start(start("t2", "read"));
-    panel.thinking_delta(LONG_THOUGHT);
+    panel.tool_start(with_command(start("t2", BASH_TOOL_NAME), LONG_COMMAND));
     render(&mut panel, WIDE_WIDTH, VIEW_HEIGHT);
     let wide = segment_text(&panel, summary_seg(&panel, 0));
-    assert!(wide.ends_with(LONG_THOUGHT), "{wide}");
+    assert!(wide.ends_with(LONG_COMMAND), "{wide}");
 
-    hold_detail_refresh(&mut panel);
     render(&mut panel, NARROW_WIDTH, VIEW_HEIGHT);
     let summary = summary_seg(&panel, 0);
     let text = segment_text(&panel, summary);
