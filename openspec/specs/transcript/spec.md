@@ -217,20 +217,19 @@ session file contents, headless or print output, or ACP behavior.
 
 ### Requirement: Live activity detail
 
-A collapsed summary SHALL show the run's current activity on one truncated line
-in secondary/dim styling, after its counts or alone when the counts and detail
-cannot share the row. A streaming thought that belongs to the run SHALL win over
-any running tool; otherwise the latest running tool SHALL be shown. A tool SHALL
-be labeled with its name and header, and a thought with `thinking> ` plus its
-latest visible line.
+A collapsed summary SHALL show the run's latest running tool on one truncated
+line, after its counts or alone when the counts and detail cannot share the row.
+A tool SHALL be labeled with its name and header. A streaming thought SHALL NOT
+supply detail text; it changes only the counts and the status marker.
 
 #### Scenario: Detail follows counts
 - **WHEN** a run has one finished read and one running bash call
 - **THEN** the summary shows `1 read · bash> ...` on its counts row
 
-#### Scenario: Thought wins over a tool
-- **WHEN** a thought is streaming into the run while a tool is running
-- **THEN** the summary shows the `thinking> ` detail instead of the tool label
+#### Scenario: A thought adds no detail text
+- **WHEN** a thought is streaming into the run
+- **THEN** none of its text reaches the summary, which counts it and shows the
+  latest running tool, if any
 
 #### Scenario: Latest running tool wins
 - **WHEN** several tools are running in the same run
@@ -244,10 +243,11 @@ latest visible line.
 - **WHEN** the row is too narrow for the counts and a readable detail together
 - **THEN** the summary shows the live detail alone while the run is busy
 
-#### Scenario: Dim styling
+#### Scenario: Styling
 - **WHEN** a collapsed summary shows counts and a live detail
-- **THEN** both use secondary/dim styling while the status marker keeps its
-  spinner or success/error color
+- **THEN** the counts and the `tool (+N)>` prefix use the tool color, the header
+  text after the prefix uses secondary/dim styling, and the status marker keeps
+  its spinner or success/error color
 
 #### Scenario: Expanded run
 - **WHEN** the user expands the run while its work is running
@@ -276,20 +276,22 @@ to its header otherwise.
 - **WHEN** a running bash call has no raw command, such as an older restored row
 - **THEN** the detail falls back to its header
 
-### Requirement: Live detail updates are throttled
+### Requirement: Streaming thoughts add no detail text
 
-The live detail SHALL refresh at most once per approximately 100ms while text
-streams, and SHALL apply one final refresh after the last change. Tool start,
-finish, and background-outcome events SHALL update immediately.
+A streaming thought SHALL NOT rewrite the live detail. It SHALL change the
+counts and the status marker once, when it starts, and its text SHALL reach the
+transcript only when the thought is flushed. Tool start, finish, and
+background-outcome events SHALL update the detail immediately.
 
-#### Scenario: Streaming text is throttled
-- **WHEN** thought text streams faster than the refresh interval
-- **THEN** the detail rebuilds at most once per interval, not per token
+#### Scenario: Streaming thought
+- **WHEN** a thought streams into a run
+- **THEN** the summary counts it and spins, and names the latest running tool
+  when one exists
 
-#### Scenario: Trailing refresh
-- **WHEN** the last change lands between two refresh intervals
-- **THEN** one more refresh shows it without waiting for another token
+#### Scenario: Flushed thought
+- **WHEN** the thought flushes into a message
+- **THEN** its text appears in the transcript and never in the summary
 
 #### Scenario: Tool events are immediate
 - **WHEN** a tool starts, finishes, or receives a background outcome
-- **THEN** the detail and its `(+N)` count update without the throttle delay
+- **THEN** the detail and its `(+N)` count update immediately
