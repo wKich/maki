@@ -41,7 +41,8 @@ use maki_lua::session_snapshot::{
 use maki_lua::{
     EventHandle, HintReader, InputMode, InputRequest, InputRulesReader, Key, KeymapReader,
     LuaCommandReader, ModelRequest, PackCommand, PackPreparation, PlanRequest, SessionEndReason,
-    SessionRequest, TaskRequest, UiAction, UiReply, WinEvent, fetch_provider_usage,
+    SessionRequest, TaskRequest, TranscriptViewReader, UiAction, UiReply, WinEvent,
+    fetch_provider_usage,
 };
 use maki_providers::Timeouts;
 use maki_providers::model_registry;
@@ -145,6 +146,8 @@ pub struct EventLoopParams {
     /// How long `exit_on_done` waits for background work, `None` for not at all.
     pub background_wait: Option<Duration>,
     pub lua_command_reader: LuaCommandReader,
+    pub transcript_view_reader: TranscriptViewReader,
+    pub transcript_selection: crate::app::TranscriptSelectionSlot,
     pub keymap_reader: KeymapReader,
     pub hint_reader: HintReader,
     pub input_rules_reader: InputRulesReader,
@@ -510,6 +513,8 @@ struct SpawnCtx {
     timeouts: Timeouts,
     custom_commands: Arc<[CustomCommand]>,
     lua_command_reader: LuaCommandReader,
+    transcript_view_reader: TranscriptViewReader,
+    transcript_selection: crate::app::TranscriptSelectionSlot,
     keymap_reader: KeymapReader,
     hint_reader: HintReader,
     input_rules_reader: InputRulesReader,
@@ -572,6 +577,8 @@ impl SpawnCtx {
             permissions,
             Arc::clone(&self.custom_commands),
             self.lua_event_handle.clone(),
+            self.transcript_view_reader.clone(),
+            self.transcript_selection.clone(),
         );
         app.trust = self.trust.clone();
         handles.apply_to_app(&mut app);
@@ -961,6 +968,8 @@ impl<'t> EventLoop<'t> {
             exit_on_done,
             background_wait,
             lua_command_reader,
+            transcript_view_reader,
+            transcript_selection,
             keymap_reader,
             hint_reader,
             input_rules_reader,
@@ -1028,6 +1037,8 @@ impl<'t> EventLoop<'t> {
             timeouts,
             custom_commands: Arc::from(commands),
             lua_command_reader,
+            transcript_view_reader,
+            transcript_selection,
             keymap_reader,
             hint_reader,
             input_rules_reader,

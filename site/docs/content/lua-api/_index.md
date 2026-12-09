@@ -897,6 +897,94 @@ maki.api.register_command({
 
 ---
 
+### `maki.api.register_transcript_view()` {#maki-api-register_transcript_view}
+
+```lua
+maki.api.register_transcript_view({opts})
+```
+
+Registers a transcript view that decides how the chat groups rows and
+what a collapsed group shows. The TUI keeps scrolling, search, expansion,
+selection and streaming; a view only returns the layout.
+
+The name is namespaced after your plugin, like `register_action`:
+`register_transcript_view({ name = "quiet", ... })` in `init.lua` becomes
+`"user.quiet"`, in a package `acme` it becomes `"acme.quiet"`, and a
+built-in plugin registers under `"maki."`. Selecting the view happens
+through `ui.transcript_view` or `/transcript`.
+
+`layout(rows, ctx)` runs synchronously and must not await. Return `nil` to
+leave the transcript as it is, or a list of `message` and `group` items
+that covers every row you received, in order:
+
+```lua
+{ kind = "message", index = 3 }
+{ kind = "group", id = "run-3", first = 3, last = 6,
+  body = maki.ui.buf({ scratch = true }):line("3 commands"),
+  gutter = { text = "●", style = "tool_success" } }
+```
+
+A group hides `first..last` and shows `body`, a Buf the host snapshots
+when `layout` returns. Named span styles follow the active theme. Clicking
+a summary expands the hidden rows, which the host renders itself. `live =
+true` on the last group claims the streaming thought.
+
+Each row carries `index` and `kind` (`user`, `assistant`, `thinking`,
+`tool`, `notice`, `error`, `done`, `plugin_item`), and when the host has
+them `tool`, `status`, `running`, `failed`, `header`, `command`,
+`annotation`, `path`, `diff` (`added`/`removed`), `lines`, `instructions`,
+`usage`, `timestamp`, `task_end`, and `background`. Rows never carry
+message or tool output bodies.
+
+`ctx` carries `start` (the absolute index of `rows[1]`), `width` (body
+columns after the gutter), `reason` (`load`, `append`, `update`, `resize`,
+`toggle`, `select`, `theme`), `live_thinking`, `session_id`, `task_id`, and
+`ctx:is_expanded(id)`.
+
+`incremental = true` lets the host pass only the rows after a change,
+starting at `ctx.start`; return items for those rows only. The host may
+still ask for the full transcript, so handle both.
+
+Without `session_read` the content fields (`header`, `command`, `path`,
+`diff`, `instructions`) are withheld and the host warns once; the view
+still works from the structural fields.
+
+**Parameters:**
+
+- `{opts}` (`table`) `{ name = "quiet", layout = fn, incremental = false }`.
+
+**Returns:** (`string`) The full name to select, like `"user.quiet"`.
+
+**Example:**
+
+```lua
+-- One summary for each run of thinking and tool rows.
+maki.api.register_transcript_view({
+  name = "quiet",
+  incremental = true,
+  layout = function(rows, ctx)
+    local items, run = {}, nil
+    for i = 1, #rows do
+      local row = rows[i]
+      if row.kind == "thinking" or row.kind == "tool" then
+        run = run or { first = row.index, count = 0 }
+        run.count = run.count + 1
+      else
+        if run then
+          items[#items + 1] = group(run)
+          run = nil
+        end
+        items[#items + 1] = { kind = "message", index = row.index }
+      end
+    end
+    if run then items[#items + 1] = group(run) end
+    return items
+  end,
+})
+```
+
+---
+
 ### `maki.api.create_autocmd()` {#maki-api-create_autocmd}
 
 ```lua
@@ -10060,6 +10148,24 @@ function ToolView.restore(output: string, opts: Opts?): Buf
 -- "markdown"`). {opts.width} is the wrap width and defaults to the body
 -- column of the current terminal. Errors stay plain, as they do live.
 function ToolView.restore_markdown(output: string, is_error: boolean?, opts: Opts): Buf
+```
+
+### `require("maki.transcript")`
+
+```lua
+--!strict
+-- The bundled compact transcript view: runs of thinking and tool calls fold
+-- into one summary, and a background task's result notice closes the run it
+-- follows. Kept beside the plugin rather than inside it so a user's view can
+-- reuse the counting and label rules.
+function Transcript.is_foldable(row): boolean
+function Transcript.is_task_notice(row): boolean
+function Transcript.category_text(summary): string
+
+--- The compact view's `layout`. Groups maximal runs of thinking and tool
+--- rows, absorbs task notices that close a run, and hands every other row
+--- through.
+function Transcript.layout(rows, ctx)
 ```
 
 ### `require("maki.truncate")`

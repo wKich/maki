@@ -118,6 +118,10 @@ impl App {
                 }
                 vec![]
             }
+            "/transcript" => {
+                self.cmd_transcript(&cmd.args);
+                vec![]
+            }
             "/workflow" => {
                 self.state.workflow = !self.state.workflow;
                 self.flash(
