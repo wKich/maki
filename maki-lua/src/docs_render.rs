@@ -164,8 +164,7 @@ expansion, selection and streaming. A view is a `layout` function that hands
 back `message` and `group` items, and the host draws them.
 
 The bundled `compact` plugin registers `maki.compact` with the same public
-call, so it doubles as reference code. Select a view with
-`ui.transcript_view` or `/transcript`.
+call, so it doubles as reference code. Select a view with `ui.transcript_view`.
 
 {PERMISSIONS}
 
