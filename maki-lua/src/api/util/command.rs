@@ -762,6 +762,8 @@ pub enum BuiltinAction {
     Newline,
     /// Moves the main chat's movable running calls to the background.
     Background,
+    /// Turns the active transcript view off, then back on.
+    TranscriptToggle,
 }
 
 impl BuiltinAction {
@@ -792,7 +794,8 @@ impl BuiltinAction {
             | Self::PrevChat
             | Self::NextChat
             | Self::ModelPicker
-            | Self::InputRaw => &[],
+            | Self::InputRaw
+            | Self::TranscriptToggle => &[],
             Self::PopQueue => &[Permission::SessionWrite],
             Self::Undo | Self::Redo | Self::HistoryPrev | Self::HistoryNext | Self::Newline => {
                 EDITS_TEXT

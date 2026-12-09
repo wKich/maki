@@ -14,6 +14,7 @@ Type `/` in the input box to open the command palette.
 | Command | Description |
 |---------|-------------|
 | `/compact` | Summarize and compact conversation history (optional guidance) |
+| `/transcript` | Toggle, select, list, or turn off the transcript view |
 | `/new` | Start a new session (! stops background tasks) |
 | `/fork` | Fork this session and switch to the copy |
 | `/help` | Show keybindings |
