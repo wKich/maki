@@ -202,7 +202,6 @@ fn build_app_with_ui_config(dir: StateDir, writer: Arc<StorageWriter>, ui_config
         tab,
         test_permissions(false),
         ui_config,
-        super::transcript_selection_slot(),
     )
 }
 
@@ -219,7 +218,6 @@ fn build_app_with_lua(
         tab,
         test_permissions(false),
         UiConfig::default(),
-        super::transcript_selection_slot(),
     )
 }
 
@@ -243,7 +241,6 @@ fn build_app_with_session(
     tab: OpenSession,
     permissions: Arc<PermissionManager>,
     ui_config: UiConfig,
-    selection: super::TranscriptSelectionSlot,
 ) -> App {
     // Mirrors the event loop, where the session's own spec decides and the
     // startup model catches one that will not resolve.
@@ -267,7 +264,6 @@ fn build_app_with_session(
         Arc::from([]),
         maki_lua::EventHandle::disconnected_for_test(),
         maki_lua::TranscriptViewReader::empty(),
-        selection,
     )
 }
 
@@ -302,7 +298,6 @@ fn spawned_app(tab: OpenSession, permissions: Arc<PermissionManager>) -> App {
         tab,
         permissions,
         UiConfig::default(),
-        super::transcript_selection_slot(),
     );
     let (shared_queue, _rx, _notify_rx) = shared_queue::queue();
     app.queue.set_shared(shared_queue);
@@ -13961,15 +13956,17 @@ fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
 }
 
 #[test]
-fn compact_transcript_leaves_the_session_payload_unchanged() {
+fn transcript_views_leave_the_session_payload_unchanged() {
     let (_full_tmp, _full_dir, _full_writer, mut full) = tempdir_app();
     let (_compact_tmp, _compact_dir, _compact_writer, mut compact) =
         tempdir_app_with_ui_config(UiConfig {
-            compact_transcript: true,
+            transcript_view: "maki.compact".into(),
             ..UiConfig::default()
         });
-    let (_view_tmp, _view_dir, _view_writer, mut selected) = tempdir_app();
-    selected.set_transcript_view(Some("user.quiet".into()));
+    let (_view_tmp, _view_dir, _view_writer, mut selected) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: "user.quiet".into(),
+        ..UiConfig::default()
+    });
 
     for app in [&mut full, &mut compact, &mut selected] {
         app.status = Status::Streaming;
@@ -13987,7 +13984,6 @@ fn compact_transcript_leaves_the_session_payload_unchanged() {
         }))));
     }
 
-    assert!(compact.ui_config.compact_transcript);
     let expected = serde_json::to_value(full.export().messages.as_ref()).unwrap();
     assert_eq!(
         serde_json::to_value(compact.export().messages.as_ref()).unwrap(),
@@ -14013,24 +14009,24 @@ fn compact_transcript_leaves_the_session_payload_unchanged() {
 }
 
 #[test]
-fn compact_transcript_selects_the_bundled_view() {
+fn transcript_view_selects_the_bundled_view() {
     let (_tmp, _dir, _writer, app) = tempdir_app_with_ui_config(UiConfig {
-        compact_transcript: true,
+        transcript_view: "maki.compact".into(),
         ..UiConfig::default()
     });
 
-    assert_eq!(app.transcript_view.as_deref(), Some(MAKI_COMPACT_VIEW));
+    assert_eq!(app.transcript_view.as_deref(), Some("maki.compact"));
     assert_eq!(
         app.chats[0].transcript_view().map(AsRef::as_ref),
-        Some(MAKI_COMPACT_VIEW)
+        Some("maki.compact")
     );
 }
 
-#[test_case("user.quiet", Some("user.quiet") ; "explicit_view_wins")]
-#[test_case("none", None ; "none_turns_it_off")]
-fn a_configured_view_takes_precedence(configured: &str, expected: Option<&str>) {
+#[test_case("", None ; "empty_shows_every_row")]
+#[test_case("user.quiet", Some("user.quiet") ; "selects_a_view")]
+#[test_case("none", None ; "none_shows_every_row")]
+fn a_configured_view_is_selected(configured: &str, expected: Option<&str>) {
     let (_tmp, _dir, _writer, app) = tempdir_app_with_ui_config(UiConfig {
-        compact_transcript: true,
         transcript_view: configured.into(),
         ..UiConfig::default()
     });
@@ -14039,74 +14035,11 @@ fn a_configured_view_takes_precedence(configured: &str, expected: Option<&str>) 
 }
 
 #[test]
-fn the_transcript_command_toggles_and_restores() {
+fn every_chat_follows_the_configured_view() {
     let (_tmp, _dir, _writer, mut app) = tempdir_app_with_ui_config(UiConfig {
-        compact_transcript: true,
+        transcript_view: "user.quiet".into(),
         ..UiConfig::default()
     });
-
-    app.execute_command(cmd("/transcript"), 0);
-    assert_eq!(app.transcript_view, None);
-    app.execute_command(cmd("/transcript"), 0);
-    assert_eq!(app.transcript_view.as_deref(), Some(MAKI_COMPACT_VIEW));
-    app.execute_command(cmd("/transcript off"), 0);
-    assert_eq!(app.transcript_view, None);
-}
-
-#[test]
-fn the_transcript_toggle_action_matches_the_command() {
-    let (_tmp, _dir, _writer, mut app) = tempdir_app_with_ui_config(UiConfig {
-        compact_transcript: true,
-        ..UiConfig::default()
-    });
-
-    let (handled, _) = app.run_action(BuiltinAction::TranscriptToggle, None);
-    assert!(handled);
-    assert_eq!(app.transcript_view, None);
-    let (handled, _) = app.run_action(BuiltinAction::TranscriptToggle, None);
-    assert!(handled);
-    assert_eq!(app.transcript_view.as_deref(), Some(MAKI_COMPACT_VIEW));
-}
-
-#[test]
-fn the_transcript_command_lists_the_registered_views() {
-    let (_tmp, _dir, _writer, mut app) = tempdir_app();
-    app.transcript_view_reader = maki_lua::TranscriptViewReader::from_views(vec![
-        maki_lua::TranscriptViewInfo {
-            name: "maki.compact".into(),
-            plugin: "compact".into(),
-            incremental: true,
-        },
-        maki_lua::TranscriptViewInfo {
-            name: "user.quiet".into(),
-            plugin: "global/init.lua".into(),
-            incremental: false,
-        },
-    ]);
-    app.transcript_view = Some("maki.compact".into());
-
-    app.execute_command(cmd("/transcript list"), 0);
-
-    let listing = app.status_bar.flash_text().expect("a listing");
-    assert!(listing.contains("maki.compact"), "{listing}");
-    assert!(listing.contains("user.quiet"), "{listing}");
-    assert!(listing.contains("* maki.compact"), "{listing}");
-}
-
-#[test]
-fn selecting_a_missing_view_warns_and_falls_back() {
-    let (_tmp, _dir, _writer, mut app) = tempdir_app();
-
-    app.execute_command(cmd("/transcript user.ghost"), 0);
-
-    assert_eq!(app.transcript_view.as_deref(), Some("user.ghost"));
-    let warning = app.status_bar.flash_text().expect("a warning");
-    assert!(warning.contains("user.ghost"), "{warning}");
-}
-
-#[test]
-fn every_chat_follows_the_selection() {
-    let (_tmp, _dir, _writer, mut app) = tempdir_app();
     let session = app.state.session.id;
     app.chats.push(crate::chat::Chat::new(
         session,
@@ -14115,7 +14048,7 @@ fn every_chat_follows_the_selection() {
         app.ui_config.clone(),
         app.lua_event_handle.clone(),
     ));
-    app.set_transcript_view(Some("user.quiet".into()));
+    app.sync_transcript_views();
 
     for chat in &app.chats {
         assert_eq!(
@@ -14123,47 +14056,4 @@ fn every_chat_follows_the_selection() {
             Some("user.quiet")
         );
     }
-}
-
-#[test]
-fn the_selection_is_not_written_to_the_session() {
-    let (_tmp, _dir, _writer, mut app) = tempdir_app();
-    let before = serde_json::to_value(app.export().messages.as_ref()).unwrap();
-
-    app.execute_command(cmd("/transcript user.quiet"), 0);
-    app.execute_command(cmd("/transcript off"), 0);
-
-    let after = serde_json::to_value(app.export().messages.as_ref()).unwrap();
-    assert_eq!(before, after);
-}
-
-#[test]
-fn a_runtime_selection_survives_a_rebuild() {
-    let slot = super::transcript_selection_slot();
-    let dir = tmp_state();
-    let writer = Arc::new(test_writer(dir.clone()));
-    let tab = OpenSession::fresh(TEST_MODEL_SPEC, TEST_CWD, &dir);
-    let mut app = build_app_with_session(
-        dir.clone(),
-        Arc::clone(&writer),
-        LuaCommandReader::empty(),
-        tab,
-        test_permissions(false),
-        UiConfig::default(),
-        Arc::clone(&slot),
-    );
-    app.set_transcript_view(Some("user.quiet".into()));
-
-    let tab = OpenSession::fresh(TEST_MODEL_SPEC, TEST_CWD, &dir);
-    let rebuilt = build_app_with_session(
-        dir,
-        writer,
-        LuaCommandReader::empty(),
-        tab,
-        test_permissions(false),
-        UiConfig::default(),
-        slot,
-    );
-
-    assert_eq!(rebuilt.transcript_view.as_deref(), Some("user.quiet"));
 }

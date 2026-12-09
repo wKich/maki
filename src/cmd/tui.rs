@@ -466,7 +466,6 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         storage: &storage,
         interaction,
     };
-    let transcript_selection = maki_ui::app::transcript_selection_slot();
 
     loop {
         for OpenSession { session, .. } in &mut tabs {
@@ -512,7 +511,6 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 background_wait: cli.background_wait(),
                 lua_command_reader: stack.plugin_host.command_reader(),
                 transcript_view_reader: stack.plugin_host.transcript_view_reader(),
-                transcript_selection: Arc::clone(&transcript_selection),
                 keymap_reader: stack.plugin_host.keymap_reader(),
                 hint_reader: stack.plugin_host.hint_reader(),
                 input_rules_reader: stack.plugin_host.input_rules_reader(),

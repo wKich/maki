@@ -147,7 +147,6 @@ pub struct EventLoopParams {
     pub background_wait: Option<Duration>,
     pub lua_command_reader: LuaCommandReader,
     pub transcript_view_reader: TranscriptViewReader,
-    pub transcript_selection: crate::app::TranscriptSelectionSlot,
     pub keymap_reader: KeymapReader,
     pub hint_reader: HintReader,
     pub input_rules_reader: InputRulesReader,
@@ -514,7 +513,6 @@ struct SpawnCtx {
     custom_commands: Arc<[CustomCommand]>,
     lua_command_reader: LuaCommandReader,
     transcript_view_reader: TranscriptViewReader,
-    transcript_selection: crate::app::TranscriptSelectionSlot,
     keymap_reader: KeymapReader,
     hint_reader: HintReader,
     input_rules_reader: InputRulesReader,
@@ -578,7 +576,6 @@ impl SpawnCtx {
             Arc::clone(&self.custom_commands),
             self.lua_event_handle.clone(),
             self.transcript_view_reader.clone(),
-            self.transcript_selection.clone(),
         );
         app.trust = self.trust.clone();
         handles.apply_to_app(&mut app);
@@ -969,7 +966,6 @@ impl<'t> EventLoop<'t> {
             background_wait,
             lua_command_reader,
             transcript_view_reader,
-            transcript_selection,
             keymap_reader,
             hint_reader,
             input_rules_reader,
@@ -1038,7 +1034,6 @@ impl<'t> EventLoop<'t> {
             custom_commands: Arc::from(commands),
             lua_command_reader,
             transcript_view_reader,
-            transcript_selection,
             keymap_reader,
             hint_reader,
             input_rules_reader,

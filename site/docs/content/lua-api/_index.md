@@ -911,7 +911,7 @@ The name is namespaced after your plugin, like `register_action`:
 `register_transcript_view({ name = "quiet", ... })` in `init.lua` becomes
 `"user.quiet"`, in a package `acme` it becomes `"acme.quiet"`, and a
 built-in plugin registers under `"maki."`. Selecting the view happens
-through `ui.transcript_view` or `/transcript`.
+through `ui.transcript_view`.
 
 `layout(rows, ctx)` runs synchronously and must not await. Return `nil` to
 leave the transcript as it is, or a list of `message` and `group` items

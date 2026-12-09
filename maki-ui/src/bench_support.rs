@@ -86,7 +86,6 @@ pub fn app(storage: StateDir) -> App {
         Arc::from([]),
         EventHandle::disconnected_for_test(),
         TranscriptViewReader::empty(),
-        crate::app::transcript_selection_slot(),
     )
 }
 
