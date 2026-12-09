@@ -70,6 +70,10 @@ use crate::api::slot::{
 use crate::api::tool::{
     DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply, resolve_rules,
 };
+use crate::api::transcript::{
+    TranscriptCtx, TranscriptLayoutReply, TranscriptRow, TranscriptViewReader, TranscriptViewStore,
+    TranscriptViewWriter, clear_plugin_views, run_layout,
+};
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
 use crate::api::ui::{HintStore, WinStore, clear_session_hints, publish_hint_snapshot};
@@ -592,6 +596,12 @@ pub enum Request {
     },
     RestoreComplete {
         flag: Arc<AtomicBool>,
+    },
+    /// One `layout` call for the active transcript view.
+    LayoutTranscript {
+        ctx: TranscriptCtx,
+        rows: Arc<Vec<TranscriptRow>>,
+        reply: oneshot::Sender<TranscriptLayoutReply>,
     },
     FireAutocmd {
         event: String,
@@ -3846,6 +3856,7 @@ impl LuaRuntime {
         shutdown: Arc<AtomicBool>,
         ui_action_tx: Option<UnboundedSender<UiAction>>,
         command_writer: LuaCommandWriter,
+        transcript_writer: TranscriptViewWriter,
         keymap_writer: KeymapWriter,
         hint_writer: HintWriter,
         jit: bool,
@@ -3888,6 +3899,8 @@ impl LuaRuntime {
         lua.set_app_data(PluginEnvs::default());
         lua.set_app_data(HostUi(ui_action_tx.clone()));
         lua.set_app_data(command_writer);
+        lua.set_app_data(transcript_writer);
+        lua.set_app_data(TranscriptViewStore::default());
         lua.set_app_data(PromptHintCallbacks::default());
         lua.set_app_data(PluginOptionSpecs::default());
         lua.set_app_data(crate::api::pack::PackDeclarations::default());
@@ -4003,6 +4016,7 @@ impl LuaRuntime {
         // handler captured the permissions the user just revoked.
         clear_plugin_rows(&self.lua, name);
         clear_plugin_actions(&self.lua, name);
+        clear_plugin_views(&self.lua, name);
         release_mode(&self.lua, name);
         release_cursor(&self.lua, name);
         let mut revision_guard = None;
@@ -5815,6 +5829,7 @@ pub(crate) struct LuaThread {
     pub join: Option<JoinHandle<()>>,
     pub shutdown: Arc<AtomicBool>,
     pub command_reader: LuaCommandReader,
+    pub transcript_view_reader: TranscriptViewReader,
     pub keymap_reader: KeymapReader,
     pub hint_reader: crate::api::util::command::HintReader,
     pub input_rules_reader: InputRulesReader,
@@ -5849,6 +5864,7 @@ pub fn spawn(
     let ui_waker = UiWaker::default();
     let ui_waker_thread = ui_waker.clone();
     let (command_writer, command_reader) = LuaCommandWriter::new();
+    let (transcript_writer, transcript_view_reader) = TranscriptViewWriter::new();
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
     let (hint_writer, hint_reader) = HintWriter::new();
     let (input_rule_store, input_rules_reader) = InputRuleStore::new();
@@ -5874,6 +5890,7 @@ pub fn spawn(
                 shutdown_thread,
                 (interaction == Interaction::Tty).then_some(ui_action_tx),
                 command_writer,
+                transcript_writer,
                 keymap_writer,
                 hint_writer,
                 jit,
@@ -6275,6 +6292,13 @@ pub fn spawn(
                         Request::RestoreComplete { flag } => {
                             release_once_restored(&restores, flag);
                         }
+                        Request::LayoutTranscript { ctx, rows, reply } => {
+                            let lua = rt.lua.clone();
+                            spawn_local(async move {
+                                let answer = run_layout(&lua, ctx, rows).await;
+                                let _ = reply.send(answer);
+                            });
+                        }
                         Request::ClickTool {
                             tool_use_id,
                             row,
@@ -6374,6 +6398,7 @@ pub fn spawn(
         join: Some(handle),
         shutdown,
         command_reader,
+        transcript_view_reader,
         keymap_reader,
         hint_reader,
         input_rules_reader,

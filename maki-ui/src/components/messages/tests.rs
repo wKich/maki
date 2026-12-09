@@ -1,7 +1,6 @@
 use super::segment::{self, GUTTER_COLS};
 use super::*;
 use crate::chat::{DONE_TEXT, ERROR_TEXT};
-use crate::components::ELLIPSIS;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::components::tool_display::{BACKGROUND_INDICATOR, TOOL_INDICATOR};
 use crate::markdown::{EXPAND_HINT, TRUNCATION_PREFIX};
@@ -3657,23 +3656,6 @@ fn tool_output_wraps_behind_the_gutter_and_copies_without_it() {
     );
 }
 
-fn compact_panel() -> MessagesPanel {
-    let config = UiConfig {
-        compact_transcript: true,
-        ..UiConfig::default()
-    };
-    MessagesPanel::new(config, EventHandle::disconnected_for_test())
-}
-
-fn summary_seg(panel: &MessagesPanel, key: usize) -> usize {
-    panel
-        .folds
-        .iter()
-        .find(|fold| fold.first_msg == key)
-        .expect("fold missing")
-        .summary_seg
-}
-
 fn segment_text(panel: &MessagesPanel, seg: usize) -> String {
     panel
         .cache
@@ -3700,828 +3682,605 @@ fn click_segment(panel: &mut MessagesPanel, seg: usize) -> ClickOutcome {
     )
 }
 
-const LIVE_REASONING: &str = "live reasoning that must stay folded";
-const LONG_COMMAND: &str = "cargo test --workspace --all-targets -- --nocapture --test-threads=1";
+/// The bundled `maki.compact` provider's behavior matrix, run through the
+/// real Lua thread and the public transcript view API.
+mod compact_view_matrix {
+    use std::sync::Arc;
+    use std::time::Duration;
 
-fn with_command(mut event: ToolStartEvent, command: &str) -> ToolStartEvent {
-    event.raw_input = Some(serde_json::json!({ "command": command }));
-    event
+    use maki_agent::tools::ToolRegistry;
+    use maki_lua::{PluginHost, TranscriptCtx, TranscriptItem, TranscriptLayoutReply};
+
+    use super::super::view;
+    use super::*;
+
+    const WIDTH: u16 = VIEW_WIDTH - 2;
+    const NARROW: u16 = 18;
+    const USAGE: &str = "10 tokens";
+    const COMMAND: &str = "cargo nextest run -p maki-ui";
+    const HEADER: &str = "run";
+
+    fn tool(name: &str, status: ToolStatus) -> DisplayMessage {
+        DisplayMessage::new(
+            DisplayRole::Tool(Box::new(ToolRole {
+                id: name.into(),
+                status,
+                name: Arc::from(name),
+            })),
+            HEADER.into(),
+        )
+    }
+
+    fn bash(command: &str) -> DisplayMessage {
+        let mut msg = tool(BASH_TOOL_NAME, ToolStatus::InProgress);
+        msg.tool_raw_input = Some(Arc::new(serde_json::json!({ "command": command })));
+        msg
+    }
+
+    fn thinking() -> DisplayMessage {
+        DisplayMessage::new(DisplayRole::Thinking, "thought".into())
+    }
+
+    fn task_notice() -> DisplayMessage {
+        let mut msg = DisplayMessage::new(DisplayRole::Notice, "task done".into());
+        msg.task_end = Some(BackgroundOutcome::Done);
+        msg
+    }
+
+    fn layout(
+        messages: &[DisplayMessage],
+        width: u16,
+        live: bool,
+        expanded: Vec<String>,
+    ) -> Vec<TranscriptItem> {
+        let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+        let ctx = TranscriptCtx {
+            view: Arc::from("maki.compact"),
+            start: 1,
+            width,
+            reason: "load",
+            live_thinking: live,
+            expanded,
+            ..Default::default()
+        };
+        let rx = host
+            .event_handle()
+            .request_transcript_layout(ctx, Arc::new(view::rows(messages, 0)));
+        match maki_lua::test_support::wait_reply(rx, Duration::from_secs(10)).unwrap() {
+            TranscriptLayoutReply::Layout(items) => items,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn group_bounds(items: &[TranscriptItem]) -> Vec<(usize, usize)> {
+        items
+            .iter()
+            .filter_map(view::group)
+            .map(|group| (group.first, group.last))
+            .collect()
+    }
+
+    fn summary(items: &[TranscriptItem], position: usize) -> String {
+        let group = view::group(&items[position]).expect("group");
+        view::snapshot_lines(&group.body)
+            .iter()
+            .map(line_text)
+            .collect()
+    }
+
+    #[test]
+    fn counts_edit_thoughts_reads_tools() {
+        let messages = vec![
+            tool(BASH_TOOL_NAME, ToolStatus::Success),
+            tool(BASH_TOOL_NAME, ToolStatus::Success),
+            tool(WRITE_TOOL_NAME, ToolStatus::Success),
+            thinking(),
+            thinking(),
+            thinking(),
+            tool("read", ToolStatus::Success),
+            tool("read", ToolStatus::Success),
+            tool("read", ToolStatus::Success),
+            tool("read", ToolStatus::Success),
+            tool("glob", ToolStatus::Success),
+            tool(TASK_TOOL_NAME, ToolStatus::Success),
+        ];
+        let items = layout(&messages, WIDTH, false, Vec::new());
+        assert_eq!(group_bounds(&items), [(1, 12)]);
+        assert_eq!(
+            summary(&items, 0),
+            "2 commands, 1 edit, 3 thoughts, 4 reads, 2 tools"
+        );
+    }
+
+    #[test]
+    fn a_running_tool_names_itself_and_counts_parallel_ones() {
+        let messages = vec![
+            tool("read", ToolStatus::Success),
+            tool("read", ToolStatus::InProgress),
+            bash(COMMAND),
+        ];
+        let items = layout(&messages, WIDTH, false, Vec::new());
+        assert_eq!(summary(&items, 0), format!("1 read · bash (+1)> {COMMAND}"));
+    }
+
+    #[test]
+    fn a_narrow_row_gives_up_the_counts() {
+        let messages = vec![tool("read", ToolStatus::Success), bash(COMMAND)];
+        let items = layout(&messages, NARROW, false, Vec::new());
+        assert_eq!(summary(&items, 0), "bash> cargo nexte…");
+    }
+
+    #[test]
+    fn usage_is_right_aligned() {
+        let mut msg = tool("read", ToolStatus::Success);
+        msg.turn_usage = Some(USAGE.into());
+        let items = layout(&[msg], WIDTH, false, Vec::new());
+        let body = summary(&items, 0);
+        assert!(body.starts_with("1 read"), "{body}");
+        assert!(body.ends_with(USAGE), "{body}");
+        assert_eq!(body.len(), usize::from(WIDTH) - 1);
+    }
+
+    #[test]
+    fn a_task_notice_closes_its_run() {
+        let messages = vec![
+            tool(BASH_TOOL_NAME, ToolStatus::Success),
+            task_notice(),
+            task_notice(),
+            tool("read", ToolStatus::Success),
+        ];
+        let items = layout(&messages, WIDTH, false, Vec::new());
+        assert_eq!(group_bounds(&items), [(1, 3), (4, 4)]);
+        assert_eq!(summary(&items, 0), "1 command");
+        assert_eq!(summary(&items, 1), "1 read");
+    }
+
+    #[test]
+    fn a_live_thought_joins_the_last_run() {
+        let messages = vec![tool("read", ToolStatus::Success)];
+        let items = layout(&messages, WIDTH, true, Vec::new());
+        assert_eq!(summary(&items, 0), "1 thought, 1 read");
+        assert!(view::group(&items[0]).expect("group").live);
+    }
+
+    #[test]
+    fn an_expanded_run_drops_the_detail() {
+        let messages = vec![tool("read", ToolStatus::Success), bash(COMMAND)];
+        let items = layout(&messages, WIDTH, false, vec!["run:1".into()]);
+        assert_eq!(summary(&items, 0), "1 read");
+        let group = view::group(&items[0]).expect("group");
+        assert_eq!(group.gutter.as_deref(), Some("− "));
+        assert!(!group.live);
+    }
+
+    #[test]
+    fn instructions_are_counted_once() {
+        let mut first = tool("read", ToolStatus::Success);
+        first.tool_output = Some(Arc::new(ToolOutput::Plain(maki_agent::TextOutput {
+            text: String::new(),
+            instructions: Some(vec![maki_agent::InstructionBlock {
+                path: "AGENTS.md".into(),
+                content: String::new(),
+            }]),
+            state: None,
+            loaded_tools: Vec::new(),
+        })));
+        let messages = vec![first.clone(), first];
+        let items = layout(&messages, WIDTH, false, Vec::new());
+        assert_eq!(summary(&items, 0), "2 reads, 1 instruction");
+    }
 }
 
-#[test]
-fn compact_run_renders_one_summary_segment() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_start(start("t2", "read"));
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+/// A transcript view's items drive the same segment cache, expansion, search
+/// and scroll behavior the compact fold had.
+mod view_mode {
+    use std::sync::Arc;
 
-    assert_eq!(panel.folds.len(), 1);
-    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
-    assert!(panel.cache.find_by_tool_id("t1").is_none());
-    assert_eq!(
-        panel.cache.get(summary_seg(&panel, 0)).unwrap().fold,
-        Some(0)
-    );
-    assert!(
-        buffer_text(&terminal).contains("read (+1)> t2"),
-        "a busy run names its newest tool and how many others are running"
-    );
+    use maki_lua::{TranscriptGroup, TranscriptItem, TranscriptLayoutReply};
+    use tokio::sync::oneshot;
 
-    panel.tool_done(done("t1"));
-    panel.tool_done(ToolDoneEvent {
-        tool: "read".into(),
-        ..done("t2")
-    });
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let summary = segment_text(&panel, summary_seg(&panel, 0));
-    assert_eq!(summary, "1 command, 1 read");
-    assert_eq!(
+    use super::super::view::PendingView;
+    use super::*;
+
+    const VIEW: &str = "test.view";
+    const SUMMARY: &str = "2 tools";
+    const GUTTER: &str = "● ";
+    const HIDDEN_NEEDLE: &str = "hidden-needle";
+
+    fn view_panel() -> MessagesPanel {
+        let mut panel =
+            MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+        panel.set_view(Some(Arc::from(VIEW)));
         panel
-            .cache
-            .get(summary_seg(&panel, 0))
-            .unwrap()
-            .gutter
-            .as_ref()
-            .unwrap()
-            .content,
-        TOOL_INDICATOR
-    );
-    assert!(buffer_text(&terminal).contains(&format!("{TOOL_INDICATOR}1 command, 1 read")));
-}
+    }
 
-#[test]
-fn compact_streaming_thinking_joins_the_open_run_summary() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    fn message_item(index: usize) -> TranscriptItem {
+        TranscriptItem::Message { index }
+    }
 
-    panel.thinking_delta(LIVE_REASONING);
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let text = buffer_text(&terminal);
+    fn group_item(id: &str, first: usize, last: usize) -> TranscriptItem {
+        TranscriptItem::Group(TranscriptGroup {
+            id: id.into(),
+            first,
+            last,
+            body: maki_agent::BufferSnapshot::plain_text(SUMMARY.into()),
+            gutter: Some(GUTTER.into()),
+            gutter_style: SpanStyle::Named("tool_success".into()),
+            gutter_spins: false,
+            live: false,
+        })
+    }
 
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command, 1 thought"
-    );
-    assert!(
-        !text.contains(LIVE_REASONING),
-        "a streaming thought never draws its text: {text}"
-    );
-}
+    fn apply(panel: &mut MessagesPanel, items: Vec<TranscriptItem>, start: usize) {
+        let end = panel.message_count();
+        assert_eq!(
+            panel.apply_view_reply(TranscriptLayoutReply::Layout(items), start, end),
+            Dirty::YES
+        );
+    }
 
-#[test]
-fn compact_streaming_thinking_opens_the_summary_row() {
-    let mut panel = compact_panel();
-    panel.push(DisplayMessage::new(DisplayRole::User, "hi".into()));
-    panel.thinking_delta(LIVE_REASONING);
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let summary = panel.cache.len() - 1;
-
-    assert_eq!(panel.cache.get(summary).unwrap().fold, None);
-    assert_eq!(segment_text(&panel, summary), "1 thought");
-    assert!(!buffer_text(&terminal).contains(LIVE_REASONING));
-
-    panel.text_delta("");
-    panel.streaming_text.set_buffer("answer");
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!(summary_seg(&panel, 1), summary);
-    assert_eq!(segment_text(&panel, summary), "1 thought");
-    assert!(buffer_text(&terminal).contains("answer"));
-    assert!(!buffer_text(&terminal).contains(LIVE_REASONING));
-}
-
-#[test]
-fn compact_streaming_thinking_keeps_raw_rows_in_an_expanded_run() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    panel.toggle_fold(0);
-
-    panel.thinking_delta(LIVE_REASONING);
-    panel.streaming_thinking.set_buffer(LIVE_REASONING);
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert!(buffer_text(&terminal).contains(LIVE_REASONING));
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command, 1 thought"
-    );
-}
-
-#[test]
-fn compact_streaming_thinking_asks_for_the_spinner_cadence() {
-    let mut panel = compact_panel();
-    panel.push(DisplayMessage::new(DisplayRole::User, "hi".into()));
-    panel.thinking_delta(THINKING_TEXT);
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!(panel.cadence(), Cadence::SPINNER);
-}
-
-#[test]
-fn compact_stream_reset_drops_the_live_thought_from_the_summary() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    panel.thinking_delta(LIVE_REASONING);
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command, 1 thought"
-    );
-
-    panel.stream_reset();
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "1 command");
-    assert!(!buffer_text(&terminal).contains("1 thought"));
-}
-
-#[test]
-fn full_mode_keeps_each_row_and_no_folds() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert!(panel.folds.is_empty());
-    assert!(panel.cache.find_by_tool_id("t1").is_some());
-    assert!(panel.cache.get(0).unwrap().fold.is_none());
-}
-
-const TOOL_BG_THEME: &str = r##"
-[palette]
-background = "#000000"
-surface = "#1d2021"
-[ui]
-tool_bg = { bg = "surface" }
-"##;
-
-#[test]
-fn compact_summaries_use_tool_bg() {
-    crate::theme::set(Theme::from_toml(TOOL_BG_THEME).unwrap());
-    let tool_bg = Color::Rgb(0x1d, 0x20, 0x21);
-
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let row = row_of(&terminal, "1 command");
-    let buf = terminal.backend().buffer();
-    assert_eq!(buf.cell((0, row)).unwrap().bg, tool_bg);
-    assert_eq!(buf.cell((VIEW_WIDTH - 2, row)).unwrap().bg, tool_bg);
-
-    let mut live = compact_panel();
-    live.thinking_delta("still reasoning");
-    let terminal = render(&mut live, VIEW_WIDTH, VIEW_HEIGHT);
-    let row = row_of(&terminal, "1 thought");
-    let buf = terminal.backend().buffer();
-    assert_eq!(buf.cell((0, row)).unwrap().bg, tool_bg);
-    assert_eq!(buf.cell((VIEW_WIDTH - 2, row)).unwrap().bg, tool_bg);
-}
-
-#[test]
-fn clicking_the_summary_expands_then_collapses_its_rows() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let summary = summary_seg(&panel, 0);
-
-    assert_eq!(click_row(&mut panel, 0), ClickOutcome::Handled);
-    assert!(panel.expanded_folds.contains(&0));
-    assert_eq!(summary_seg(&panel, 0), summary);
-    assert_eq!(panel.cache.get(summary).unwrap().fold, Some(0));
-    assert!(panel.cache.find_by_tool_id("t1").is_some());
-
-    assert_eq!(click_row(&mut panel, 0), ClickOutcome::Handled);
-    assert!(!panel.expanded_folds.contains(&0));
-    assert!(panel.cache.find_by_tool_id("t1").is_none());
-    assert_eq!(summary_seg(&panel, 0), summary);
-}
-
-#[test]
-fn expanded_fold_renders_the_same_rows_as_full_mode() {
-    let mut compact = compact_panel();
-    let mut full = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    for panel in [&mut compact, &mut full] {
-        panel.push(DisplayMessage::new(
-            DisplayRole::Thinking,
-            "thinking".into(),
-        ));
+    fn two_tools(panel: &mut MessagesPanel) {
+        panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
         panel.tool_start(start("t1", BASH_TOOL_NAME));
-        panel.tool_done(done("t1"));
+        panel.tool_done(ToolDoneEvent {
+            output: Arc::new(ToolOutput::Plain(HIDDEN_NEEDLE.into())),
+            ..done("t1")
+        });
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        panel.tool_done(done("t2"));
     }
 
-    let full_rows = screen_rows(&mut full);
-    render(&mut compact, VIEW_WIDTH, VIEW_HEIGHT);
-    compact.toggle_fold(0);
-    let compact_rows: Vec<String> = screen_rows(&mut compact)
-        .into_iter()
-        .filter(|row| !row.starts_with('−'))
-        .collect();
-
-    assert_eq!(compact_rows, full_rows);
-}
-
-#[test]
-fn a_moved_task_splits_the_run_and_stays_visible() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", TASK_TOOL_NAME));
-    panel.tool_start(start("t2", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(panel.folds.len(), 1);
-
-    panel.set_tool_background(
-        "t1",
-        BackgroundBadge {
-            id: "task".into(),
-            started_at: None,
-            outcome: None,
-        },
-    );
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!(panel.folds.len(), 1);
-    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (1, 2));
-    assert!(panel.cache.find_by_tool_id("t1").is_some());
-    assert!(buffer_text(&terminal).contains(BACKGROUND_INDICATOR.trim()));
-}
-
-#[test]
-fn a_moved_bash_stays_in_the_run_and_counts_once_it_ends() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_start(start("t2", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    panel.set_tool_background(
-        "t1",
-        BackgroundBadge {
-            id: "task".into(),
-            started_at: None,
-            outcome: None,
-        },
-    );
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
-    assert!(panel.cache.find_by_tool_id("t1").is_none());
-
-    panel.set_background_outcome("t1", BackgroundOutcome::Done);
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command · bash> t2"
-    );
-
-    panel.tool_done(done("t2"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "2 commands");
-    assert_eq!(
-        panel
-            .cache
-            .get(summary_seg(&panel, 0))
-            .unwrap()
-            .gutter
-            .as_ref()
-            .unwrap()
-            .content,
-        TOOL_INDICATOR
-    );
-}
-
-fn task_notice(text: &str) -> DisplayMessage {
-    let mut notice = DisplayMessage::new(DisplayRole::Notice, text.into());
-    notice.task_end = Some(BackgroundOutcome::Done);
-    notice
-}
-
-#[test]
-fn a_background_finish_notice_folds_into_the_run_it_closes() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    panel.push(task_notice(NOTICE_TEXT));
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!(panel.folds.len(), 1);
-    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
-    assert!(!buffer_text(&terminal).contains(NOTICE_TEXT));
-    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "1 command");
-
-    panel.toggle_fold(0);
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert!(buffer_text(&terminal).contains(NOTICE_TEXT));
-}
-
-#[test]
-fn a_background_finish_notice_without_a_run_keeps_its_row() {
-    let mut panel = compact_panel();
-    panel.push(DisplayMessage::new(DisplayRole::Assistant, "answer".into()));
-    panel.push(task_notice(NOTICE_TEXT));
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert!(panel.folds.is_empty());
-    assert!(buffer_text(&terminal).contains(NOTICE_TEXT));
-}
-
-#[test]
-fn a_live_thought_after_a_task_notice_opens_a_new_run() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    panel.push(task_notice(NOTICE_TEXT));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    panel.thinking_delta(LIVE_REASONING);
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
-    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "1 command");
-    assert_eq!(segment_text(&panel, panel.cache.len() - 1), "1 thought");
-    assert!(!buffer_text(&terminal).contains(LIVE_REASONING));
-
-    panel.text_delta("");
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!(panel.folds.len(), 2);
-    assert_eq!((panel.folds[1].first_msg, panel.folds[1].end_msg), (2, 3));
-}
-
-#[test]
-fn a_plain_notice_still_keeps_its_row_in_compact_mode() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    panel.push(DisplayMessage::new(DisplayRole::Notice, NOTICE_TEXT.into()));
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 1));
-    assert!(buffer_text(&terminal).contains(NOTICE_TEXT));
-}
-
-#[test]
-fn a_collapsed_fold_extension_keeps_its_new_rows_hidden() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    panel.tool_start(start("t2", "read"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
-    assert!(panel.cache.find_by_tool_id("t2").is_none());
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command · read> t2"
-    );
-}
-
-#[test]
-fn new_activity_updates_a_collapsed_summary_and_shows_rows_when_expanded() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    panel.toggle_fold(0);
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(panel.folds[0].end_msg, 1);
-
-    panel.tool_start(start("t2", "read"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!((panel.folds[0].first_msg, panel.folds[0].end_msg), (0, 2));
-    assert!(panel.cache.find_by_tool_id("t2").is_some());
-
-    panel.toggle_fold(0);
-    panel.tool_done(done("t1"));
-    panel.tool_done(ToolDoneEvent {
-        tool: "read".into(),
-        ..done("t2")
-    });
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert!(panel.cache.find_by_tool_id("t2").is_none());
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command, 1 read"
-    );
-    assert_eq!(
-        panel
-            .cache
-            .get(summary_seg(&panel, 0))
-            .unwrap()
-            .gutter
-            .as_ref()
-            .unwrap()
-            .content,
-        TOOL_INDICATOR
-    );
-}
-
-#[test]
-fn reload_clears_expansion_and_rebuilds_folds() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    panel.toggle_fold(0);
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert!(panel.expanded_folds.contains(&0));
-
-    panel.load_messages(panel.messages.clone());
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert!(panel.expanded_folds.is_empty());
-    assert_eq!(panel.folds.len(), 1);
-    assert!(panel.cache.find_by_tool_id("t1").is_none());
-}
-
-#[test]
-fn summary_shows_a_folded_tool_turn_usage() {
-    const USAGE: &str = "10.6k↑ 148↓ $0.009";
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    panel.set_tool_turn_usage("t1", USAGE.into());
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    let text = segment_text(&panel, summary_seg(&panel, 0));
-    assert!(text.starts_with("1 command"), "{text:?}");
-    assert!(text.ends_with(USAGE), "{text:?}");
-}
-
-#[test]
-fn a_run_growing_while_live_updates_counts_detail_and_parallel_count() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "bash> t1");
-
-    panel.tool_start(start("t2", "read"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "read (+1)> t2"
-    );
-
-    panel.tool_done(done("t1"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command · read> t2"
-    );
-
-    panel.tool_start(start("t3", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command · bash (+1)> t3"
-    );
-}
-
-fn marker_style(panel: &MessagesPanel) -> ratatui::style::Style {
-    panel
-        .cache
-        .get(summary_seg(panel, 0))
-        .and_then(|seg| seg.gutter.clone())
-        .expect("summary missing")
-        .style
-}
-
-#[test]
-fn compact_summary_counts_and_prefix_are_bright_while_the_detail_is_dim() {
-    let palette = crate::theme::current();
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-
-    let running = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(style_of(&running, "bash> ").fg, palette.tool.fg);
-    assert_eq!(style_of(&running, "t1").fg, palette.tool_dim.fg);
-    assert_eq!(marker_style(&panel), palette.spinner);
-
-    panel.tool_done(done("t1"));
-    let settled = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(style_of(&settled, "1 command").fg, palette.tool.fg);
-    assert_eq!(marker_style(&panel), palette.tool_success);
-
-    panel.tool_start(start("t2", BASH_TOOL_NAME));
-    panel.tool_done(ToolDoneEvent {
-        is_error: true,
-        ..done("t2")
-    });
-    let failed = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(style_of(&failed, "2 commands").fg, palette.tool.fg);
-    assert_eq!(marker_style(&panel), palette.tool_error);
-}
-
-#[test]
-fn a_long_live_detail_keeps_the_summary_on_one_row() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    panel.tool_start(with_command(start("t2", BASH_TOOL_NAME), LONG_COMMAND));
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let summary = summary_seg(&panel, 0);
-    let text = segment_text(&panel, summary);
-
-    assert_eq!(
-        panel
-            .cache
-            .get(summary)
-            .unwrap()
-            .text_height(VIEW_WIDTH - 1),
-        1
-    );
-    assert!(text.starts_with("1 command · bash> "), "{text}");
-    assert!(text.ends_with(ELLIPSIS), "{text}");
-    assert!(!buffer_text(&terminal).contains(LONG_COMMAND), "{text}");
-}
-
-#[test]
-fn expanding_a_busy_run_drops_the_detail_and_shows_its_rows() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    panel.tool_start(start("t2", "read"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command · read> t2"
-    );
-
-    panel.toggle_fold(0);
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    assert_eq!(segment_text(&panel, summary_seg(&panel, 0)), "1 command");
-    assert_eq!(
-        panel
-            .cache
-            .get(summary_seg(&panel, 0))
-            .and_then(|seg| seg.gutter.clone())
-            .unwrap()
-            .content,
-        "− "
-    );
-    assert!(panel.cache.find_by_tool_id("t2").is_some());
-    assert!(buffer_text(&terminal).contains("read> t2"));
-}
-
-#[test]
-fn compact_tool_and_background_events_refresh_the_detail_at_once() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    panel.tool_start(start("t2", "read"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "read (+1)> t2"
-    );
-
-    panel.set_tool_background(
-        "t2",
-        BackgroundBadge {
-            id: "task".into(),
-            started_at: None,
-            outcome: None,
-        },
-    );
-    panel.set_background_outcome("t2", BackgroundOutcome::Done);
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 read · bash> t1"
-    );
-}
-
-#[test]
-fn compact_live_thought_only_changes_the_counts() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    panel.thinking_delta("still thinking");
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command, 1 thought"
-    );
-    assert!(!buffer_text(&terminal).contains("still thinking"));
-
-    panel.text_delta("answer");
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command, 1 thought"
-    );
-
-    panel.thinking_delta("more");
-    panel.stream_reset();
-    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(
-        segment_text(&panel, summary_seg(&panel, 0)),
-        "1 command, 1 thought"
-    );
-    assert!(!buffer_text(&terminal).contains("more"));
-}
-
-#[test]
-fn a_narrower_pane_refits_the_detail_at_once() {
-    const WIDE_WIDTH: u16 = 160;
-    const NARROW_WIDTH: u16 = 40;
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(done("t1"));
-    panel.tool_start(with_command(start("t2", BASH_TOOL_NAME), LONG_COMMAND));
-    render(&mut panel, WIDE_WIDTH, VIEW_HEIGHT);
-    let wide = segment_text(&panel, summary_seg(&panel, 0));
-    assert!(wide.ends_with(LONG_COMMAND), "{wide}");
-
-    render(&mut panel, NARROW_WIDTH, VIEW_HEIGHT);
-    let summary = summary_seg(&panel, 0);
-    let text = segment_text(&panel, summary);
-
-    assert!(text.ends_with(ELLIPSIS), "{text}");
-    assert_eq!(
-        panel
-            .cache
-            .get(summary)
-            .unwrap()
-            .text_height(NARROW_WIDTH - 1),
-        1
-    );
-}
-
-#[test]
-fn tool_output_leaves_a_collapsed_summary_alone() {
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let summary = summary_seg(&panel, 0);
-    let before = segment_text(&panel, summary);
-
-    panel.tool_output("t1", "more output");
-
-    assert_eq!(segment_text(&panel, summary), before);
-}
-
-#[test]
-fn search_reaches_hidden_tool_output_and_selecting_expands_fold() {
-    const NEEDLE: &str = "hidden-needle";
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(ToolDoneEvent {
-        output: Arc::new(ToolOutput::Plain(NEEDLE.into())),
-        ..done("t1")
-    });
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    let texts = panel.segment_search_texts();
-    let hit = texts
-        .iter()
-        .position(|text| text.contains(NEEDLE))
-        .expect("folded output must be searchable");
-    assert_eq!(hit, summary_seg(&panel, 0));
-
-    panel.scroll_to_segment(hit);
-
-    assert!(panel.expanded_folds.contains(&0));
-    let tool_seg = panel.cache.find_by_tool_id("t1").unwrap();
-    assert!(panel.segment_search_texts()[tool_seg].contains(NEEDLE));
-}
-
-#[test]
-fn full_mode_search_still_finds_tool_output() {
-    const NEEDLE: &str = "visible-needle";
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(ToolDoneEvent {
-        output: Arc::new(ToolOutput::Plain(NEEDLE.into())),
-        ..done("t1")
-    });
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    let texts = panel.segment_search_texts();
-    let tool_seg = panel.cache.find_by_tool_id("t1").unwrap();
-    assert!(texts[tool_seg].contains(NEEDLE));
-    assert!(panel.folds.is_empty());
-}
-
-#[test]
-fn search_reaches_hidden_instruction_text() {
-    const NEEDLE: &str = "follow style guide";
-    let mut panel = compact_panel();
-    panel.tool_start(start("t1", "read"));
-    panel.tool_done(ToolDoneEvent {
-        tool: "read".into(),
-        output: Arc::new(read_code_with_instructions(instruction_blocks())),
-        ..done("t1")
-    });
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    let texts = panel.segment_search_texts();
-    assert!(texts[summary_seg(&panel, 0)].contains(NEEDLE));
-}
-
-#[test]
-fn expanding_inside_a_scrolled_transcript_keeps_the_summary_visible() {
-    let mut panel = compact_panel();
-    for i in 0..8 {
-        panel.push(DisplayMessage::new(
-            DisplayRole::Assistant,
-            format!("filler {i}"),
-        ));
-    }
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    render(&mut panel, VIEW_WIDTH, 10);
-    assert!(panel.auto_scroll());
-
-    let summary = summary_seg(&panel, panel.folds[0].first_msg);
-    let summary_row = seg_start_row(&panel, summary);
-    let scroll_row = seg_start_row(&panel, panel.scroll.seg) + u32::from(panel.scroll.row);
-    let screen_row = u16::try_from(summary_row - scroll_row).expect("summary must be on screen");
-    click_row(&mut panel, screen_row);
-
-    assert!(!panel.auto_scroll());
-    render(&mut panel, VIEW_WIDTH, 10);
-    let scroll_row = seg_start_row(&panel, panel.scroll.seg) + u32::from(panel.scroll.row);
-    assert!(
-        summary_row >= scroll_row && summary_row < scroll_row + 10,
-        "the summary scrolled away"
-    );
-}
-
-#[test]
-fn a_scrolled_up_expansion_keeps_its_position() {
-    let mut panel = compact_panel();
-    for i in 0..8 {
-        panel.push(DisplayMessage::new(
-            DisplayRole::Assistant,
-            format!("filler {i}"),
-        ));
-    }
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    for i in 0..20 {
-        panel.push(DisplayMessage::new(
-            DisplayRole::Assistant,
-            format!("tail {i}"),
-        ));
-    }
-    render(&mut panel, VIEW_WIDTH, 10);
-
-    let summary = summary_seg(&panel, 8);
-    let summary_row = seg_start_row(&panel, summary);
-    panel.scroll_to(ScrollPos {
-        seg: summary,
-        row: 0,
-    });
-    render(&mut panel, VIEW_WIDTH, 10);
-    let before = panel.scroll;
-    let scroll_row = seg_start_row(&panel, before.seg) + u32::from(before.row);
-    let screen_row = u16::try_from(summary_row - scroll_row).expect("summary must be on screen");
-
-    click_row(&mut panel, screen_row);
-
-    assert_eq!(panel.scroll, before);
-    assert!(panel.expanded_folds.contains(&8));
-}
-
-#[test]
-fn expanded_fold_keeps_per_row_toggles() {
-    let mut panel = compact_panel();
-    panel.push(DisplayMessage::new(
-        DisplayRole::Thinking,
-        "thinking line\n".repeat(40),
-    ));
-    panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_done(ToolDoneEvent {
-        output: Arc::new(ToolOutput::Plain(
-            "tool line\n".repeat(40).trim_end().into(),
-        )),
-        ..done("t1")
-    });
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    panel.toggle_fold(0);
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-
-    let thinking = panel
-        .cache
-        .segments()
-        .iter()
-        .position(|seg| seg.msg_index == Some(0))
+    #[tokio::test]
+    async fn a_real_provider_lays_out_the_transcript() {
+        let host = maki_lua::PluginHost::with_all_builtins(Arc::new(
+            maki_agent::tools::ToolRegistry::new(),
+        ))
         .unwrap();
-    click_segment(&mut panel, thinking);
-    assert!(panel.messages[0].thinking_expanded);
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from("maki.compact")));
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
 
-    let tool = panel.cache.find_by_tool_id("t1").unwrap();
-    click_segment(&mut panel, tool);
-    assert!(panel.expanded_tools.get("t1").is_some_and(|exp| exp.output));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if panel.tick().take() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the bundled view laid out");
+
+        assert_eq!(panel.view_state.items.len(), 2, "items");
+        assert!(panel.expanded_folds.is_empty(), "nothing expanded");
+        assert!(panel.cache.find_by_tool_id("t1").is_none(), "collapsed");
+        let text = view_text(&mut panel);
+        assert!(text.contains("2 commands"), "{text}");
+        assert!(!text.contains(HIDDEN_NEEDLE), "{text}");
+    }
+
+    #[test]
+    fn a_new_row_requests_a_suffix_from_its_group() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)));
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 1)));
+
+        panel.view_state.pending = None;
+        let end = panel.message_count();
+        let _ = panel.apply_view_reply(
+            TranscriptLayoutReply::Layout(vec![group_item("run:1", 1, 1)]),
+            0,
+            end,
+        );
+
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+    }
+
+    #[tokio::test]
+    async fn a_missing_compact_provider_falls_back_to_full() {
+        let host =
+            maki_lua::PluginHost::new(Arc::new(maki_agent::tools::ToolRegistry::new())).unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from("maki.compact")));
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if panel.tick().take() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the missing view answered");
+
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+        let problem = panel.take_view_problem().expect("a warning");
+        assert!(problem.contains("maki.compact"), "{problem}");
+    }
+
+    #[tokio::test]
+    async fn unloading_the_active_view_falls_back_to_full() {
+        let host = maki_lua::PluginHost::with_all_builtins(Arc::new(
+            maki_agent::tools::ToolRegistry::new(),
+        ))
+        .unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from("maki.compact")));
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if panel.tick().take() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the view laid out");
+        assert!(!panel.view_state.items.is_empty());
+
+        host.unload("compact").unwrap();
+        panel.reset_view_layout();
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if panel.tick().take() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the missing view answered");
+
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn resetting_the_view_layout_reasks() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        panel.view_state.disabled = true;
+
+        panel.reset_view_layout();
+
+        assert!(panel.view_state.items.is_empty());
+        assert!(!panel.view_state.disabled);
+        assert!(panel.view_state.force_full);
+        assert!(panel.cache.segments().is_empty());
+    }
+
+    #[test]
+    fn a_layout_maps_items_to_segments() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let text = view_text(&mut panel);
+        assert!(text.contains("hello"), "{text}");
+        assert!(text.contains(SUMMARY), "{text}");
+        assert!(text.contains(GUTTER), "{text}");
+    }
+
+    #[test]
+    fn expanding_inserts_the_hidden_rows() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let items = vec![message_item(1), group_item("run:2", 2, 3)];
+        apply(&mut panel, items.clone(), 0);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert!(!view_text(&mut panel).contains(HIDDEN_NEEDLE));
+
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.fold == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, items, 1);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn collapsing_hides_them_again() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let items = vec![message_item(1), group_item("run:2", 2, 3)];
+        apply(&mut panel, items.clone(), 0);
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.fold == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, items.clone(), 1);
+        assert!(panel.cache.find_by_tool_id("t1").is_some(), "rows inserted");
+
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.fold == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, items, 1);
+        assert!(panel.cache.find_by_tool_id("t1").is_none(), "rows removed");
+        let text = view_text(&mut panel);
+        assert!(!text.contains(HIDDEN_NEEDLE), "{text}");
+    }
+
+    #[test]
+    fn search_reaches_hidden_rows_and_the_summary() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let texts = panel.segment_search_texts();
+        let summary = texts
+            .iter()
+            .find(|text| text.contains(SUMMARY))
+            .expect("summary text");
+        assert!(summary.contains(HIDDEN_NEEDLE), "{summary:?}");
+    }
+
+    #[test]
+    fn expanding_while_pinned_releases_the_bottom_pin() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert!(panel.auto_scroll);
+        panel.toggle_fold(1);
+        assert!(!panel.auto_scroll);
+    }
+
+    #[test]
+    fn a_suffix_reply_keeps_the_prefix_segments() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let prefix = segment_text(&panel, 0);
+        let len_before = panel.cache.len();
+
+        apply(&mut panel, vec![group_item("run:2", 2, 3)], 1);
+        assert_eq!(segment_text(&panel, 0), prefix);
+        assert_eq!(panel.cache.len(), len_before);
+    }
+
+    #[test]
+    fn a_stale_reply_cannot_overwrite_a_newer_layout() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let (tx, rx) = oneshot::channel();
+        let generation = panel.view_state.generation;
+        panel.view_state.pending = Some(PendingView {
+            rx,
+            start: 0,
+            end: panel.message_count(),
+            generation,
+        });
+        panel.view_state.generation += 1;
+        tx.send(TranscriptLayoutReply::Layout(vec![message_item(1)]))
+            .unwrap();
+        assert_eq!(panel.poll_view_layout(), Dirty::NO);
+        assert!(panel.view_state.items.is_empty());
+    }
+
+    #[test]
+    fn rapid_events_coalesce_to_one_request() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)));
+        panel.push(DisplayMessage::new(DisplayRole::Assistant, "one".into()));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv(), Some(("layout", Vec::new())));
+
+        panel.push(DisplayMessage::new(DisplayRole::Assistant, "two".into()));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(
+            probe.try_recv(),
+            None,
+            "a second request while one is in flight"
+        );
+    }
+
+    #[test]
+    fn a_first_layout_failure_falls_back_to_the_full_transcript() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let end = panel.message_count();
+        assert_eq!(
+            panel.apply_view_reply(TranscriptLayoutReply::Failed("boom".into()), 0, end),
+            Dirty::YES
+        );
+        assert!(panel.view_state.items.is_empty());
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+        assert!(panel.take_view_problem().is_some());
+
+        for _ in 0..MAX_VIEW_FAILURES {
+            let end = panel.message_count();
+            let _ = panel.apply_view_reply(TranscriptLayoutReply::Failed("boom".into()), 0, end);
+        }
+        assert!(panel.view_state.disabled);
+    }
+
+    #[test]
+    fn a_later_failure_keeps_the_previous_layout() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let end = panel.message_count();
+        let _ = panel.apply_view_reply(TranscriptLayoutReply::Failed("boom".into()), 1, end);
+        let text = view_text(&mut panel);
+        assert!(text.contains(SUMMARY));
+        assert!(!text.contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn a_missing_view_falls_back_and_warns() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let end = panel.message_count();
+        assert_eq!(
+            panel.apply_view_reply(TranscriptLayoutReply::Missing, 0, end),
+            Dirty::YES
+        );
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+        let problem = panel.take_view_problem().expect("a warning");
+        assert!(problem.contains(VIEW), "{problem}");
+    }
+
+    #[test]
+    fn a_declined_layout_falls_back_for_that_call() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let end = panel.message_count();
+        let _ = panel.apply_view_reply(TranscriptLayoutReply::Declined, 0, end);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
 }

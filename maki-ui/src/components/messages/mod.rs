@@ -1,16 +1,17 @@
-mod fold;
 mod render;
 mod scroll;
 mod segment;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod view;
 
 pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;
 use self::scroll::Layout;
 use self::segment::{Segment, SegmentCache, body_width};
+use self::view::{PendingView, ViewState};
 
 use super::tool_display::{
     MOVABLE_HINT, RenderCtx, RoleStyle, ToolLines, append_annotation, append_right_info,
@@ -36,7 +37,6 @@ use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,10 @@ use maki_agent::{
     BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use maki_lua::{ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView};
+use maki_lua::{
+    ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, TranscriptCtx, TranscriptItem,
+    TranscriptLayoutReply, WARM_TOOL_CAP, WinView,
+};
 use maki_storage::id::{MakiId, SessionRef};
 
 use ratatui::Frame;
@@ -66,6 +69,16 @@ const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.7;
+const VIEW_LOAD: &str = "load";
+const VIEW_APPEND: &str = "append";
+const VIEW_UPDATE: &str = "update";
+const VIEW_RESIZE: &str = "resize";
+const VIEW_TOGGLE: &str = "toggle";
+const VIEW_SELECT: &str = "select";
+/// A view that keeps failing is dropped for the session, so a plugin bug
+/// cannot cost a layout call per frame.
+const MAX_VIEW_FAILURES: u32 = 3;
+const MISSING_VIEW_PROBLEM: &str = "not registered";
 
 /// What a click in the transcript asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,8 +108,11 @@ pub struct MessagesPanel {
     viewport_height: u16,
     viewport_width: u16,
     cache: SegmentCache,
-    compact: bool,
-    folds: Vec<fold::Fold>,
+    /// The active transcript view, by full name. `None` renders every row.
+    view: Option<Arc<str>>,
+    view_state: ViewState,
+    /// Set when a view could not lay out, for the app to flash once.
+    view_problem: Option<String>,
     expanded_folds: HashSet<usize>,
     hl_worker: RenderWorker,
     image_picker: Option<Picker>,
@@ -168,8 +184,12 @@ impl MessagesPanel {
             viewport_height: 24,
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(1)),
             cache: SegmentCache::new(),
-            compact: ui_config.compact_transcript,
-            folds: Vec::new(),
+            view: None,
+            view_state: ViewState {
+                force_full: true,
+                ..ViewState::default()
+            },
+            view_problem: None,
             expanded_folds: HashSet::new(),
             hl_worker: RenderWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
@@ -200,6 +220,36 @@ impl MessagesPanel {
 
     pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
         self.restore_event_tx = event_tx;
+    }
+
+    /// Selects the transcript view by full name, or `None` for every row.
+    /// A change drops the laid-out items and asks for a fresh full layout.
+    pub(crate) fn set_view(&mut self, view: Option<Arc<str>>) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.view_state.reason = VIEW_SELECT;
+        self.cache.clear();
+        self.clear_folds();
+    }
+
+    pub(crate) fn active_view(&self) -> Option<&Arc<str>> {
+        self.view.as_ref()
+    }
+
+    /// Drops the laid-out items and asks again. Used when the published view
+    /// names changed, so an unloaded view falls back without waiting for the
+    /// next message.
+    pub(crate) fn reset_view_layout(&mut self) {
+        self.view_state.disabled = false;
+        self.cache.clear();
+        self.view_state.clear();
+    }
+
+    /// The last layout failure, for the app to flash once.
+    pub(crate) fn take_view_problem(&mut self) -> Option<String> {
+        self.view_problem.take()
     }
 
     pub(crate) fn set_chat(&mut self, session_id: MakiId, task_id: Option<Arc<str>>) {
@@ -293,15 +343,16 @@ impl MessagesPanel {
     }
 
     fn clear_folds(&mut self) {
-        self.folds.clear();
         self.expanded_folds.clear();
+        self.view_state.clear();
     }
 
     pub fn thinking_delta(&mut self, text: &str) {
         let started = self.streaming_thinking.is_empty();
         self.streaming_thinking.push(text);
-        if started && let Some(key) = self.contiguous_fold_key() {
-            self.rebuild_fold_summary(key);
+        if started && self.view.is_some() {
+            self.view_state
+                .mark_dirty(self.view_state.covered.saturating_sub(1));
         }
     }
 
@@ -656,10 +707,6 @@ impl MessagesPanel {
         self.streaming_text.clear();
         self.live_thinking_expanded = false;
         self.cancel_in_progress();
-        if let Some(fold) = self.folds.last() {
-            let key = fold.first_msg;
-            self.rebuild_fold_summary(key);
-        }
     }
 
     pub fn fail_in_progress_with_message(&mut self, message: String) {
@@ -1036,9 +1083,9 @@ impl MessagesPanel {
     }
 
     fn toggle_fold(&mut self, key: usize) -> bool {
-        let Some(fold_index) = self.folds.iter().position(|fold| fold.first_msg == key) else {
+        if self.view_state.group_at(key).is_none() {
             return false;
-        };
+        }
         let expanding = if self.expanded_folds.remove(&key) {
             false
         } else {
@@ -1046,22 +1093,24 @@ impl MessagesPanel {
             true
         };
         let was_pinned = self.auto_scroll;
-        self.rebuild_fold_cache(fold_index);
-        if expanding && was_pinned {
-            self.auto_scroll = false;
+        self.view_state.reason = VIEW_TOGGLE;
+        self.view_state.mark_dirty(key);
+        if expanding {
+            self.view_state.live_group = None;
+            if was_pinned {
+                self.auto_scroll = false;
+            }
         }
         true
     }
 
     fn expand_fold(&mut self, key: usize) {
-        if self.expanded_folds.contains(&key) {
+        if self.expanded_folds.contains(&key) || self.view_state.group_at(key).is_none() {
             return;
         }
-        let Some(fold_index) = self.folds.iter().position(|fold| fold.first_msg == key) else {
-            return;
-        };
         self.expanded_folds.insert(key);
-        self.rebuild_fold_cache(fold_index);
+        self.view_state.reason = VIEW_TOGGLE;
+        self.view_state.mark_dirty(key);
     }
 
     fn rebuild_expanded_tool(&mut self, tool_id: &str) {
@@ -1089,7 +1138,10 @@ impl MessagesPanel {
     /// running tool had to claim it was animating: it was the only way to keep
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
-        let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
+        let mut dirty = self.drain_highlights()
+            | self.poll_live_bufs()
+            | self.refresh_images()
+            | self.poll_view_layout();
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1170,6 +1222,10 @@ impl MessagesPanel {
         let theme_changed = self.theme_generation != theme_gen;
         let needs_reflow = self.viewport_width != width || theme_changed;
         if needs_reflow {
+            if self.viewport_width != width && self.view.is_some() {
+                self.view_state.force_full = true;
+                self.view_state.reason = VIEW_RESIZE;
+            }
             self.viewport_width = width;
             self.theme_generation = theme_gen;
         }
@@ -1297,25 +1353,21 @@ impl MessagesPanel {
     /// so a [`ScrollPos`] still points at the same text after the flush.
     fn rebuild_live_segments(&mut self, width: u16) {
         self.live_start = self.cache.len();
-        if !self.streaming_thinking.is_empty() {
-            if self.live_thinking_rows_shown() {
-                let collapsed = thinking::collapsed_view(
-                    thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
-                    self.streaming_thinking.line_count(),
-                    CLICKABLE,
-                    |rows| {
-                        self.streaming_thinking
-                            .render_tail(rows, width)
-                            .map(<[_]>::to_vec)
-                    },
-                );
-                let drawn_collapsed = collapsed.is_some();
-                let lines = collapsed
-                    .unwrap_or_else(|| self.streaming_thinking.render_lines(width).to_vec());
-                self.push_live_segment(lines, drawn_collapsed);
-            } else if self.contiguous_fold_key().is_none() {
-                self.push_live_thought_summary(width);
-            }
+        if !self.streaming_thinking.is_empty() && self.live_thinking_rows_shown() {
+            let collapsed = thinking::collapsed_view(
+                thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
+                self.streaming_thinking.line_count(),
+                CLICKABLE,
+                |rows| {
+                    self.streaming_thinking
+                        .render_tail(rows, width)
+                        .map(<[_]>::to_vec)
+                },
+            );
+            let drawn_collapsed = collapsed.is_some();
+            let lines =
+                collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(width).to_vec());
+            self.push_live_segment(lines, drawn_collapsed);
         }
         if !self.streaming_text.is_empty() {
             let lines = self.streaming_text.render_lines(width).to_vec();
@@ -1323,42 +1375,14 @@ impl MessagesPanel {
         }
     }
 
-    /// Raw reasoning rows are only drawn where the reader asked for detail:
-    /// full mode, or an expanded run.
+    /// A view that claims the streaming thought in its last collapsed group
+    /// keeps the host from drawing a standalone row for it.
     fn live_thinking_rows_shown(&self) -> bool {
-        !self.compact
-            || self
-                .contiguous_fold_key()
-                .is_some_and(|key| self.expanded_folds.contains(&key))
-    }
-
-    /// The fold the streaming thought would join once it flushes into a
-    /// message, which is the last run only while it still takes new work: it
-    /// must reach the end and not be closed by a task notice.
-    fn contiguous_fold_key(&self) -> Option<usize> {
-        let fold = self.folds.last()?;
-        let last = self.messages.last()?;
-        (fold.end_msg == self.messages.len() && !fold::is_task_notice(last))
-            .then_some(fold.first_msg)
+        self.view_state.live_group.is_none()
     }
 
     fn live_thought_spins(&self) -> bool {
         !self.streaming_thinking.is_empty() && !self.live_thinking_rows_shown()
-    }
-
-    /// A thought that starts a run shows as the summary row its fold takes
-    /// over when the thought flushes, so reasoning never gets a row of its own.
-    fn push_live_thought_summary(&mut self, width: u16) {
-        let summary = fold::FoldSummary {
-            thoughts: 1,
-            finished: 1,
-            live_thought: true,
-            ..fold::FoldSummary::default()
-        };
-        let (lines, gutter, spins) = fold::summary_line(&summary, &[], false, body_width(width));
-        self.cache.push_spacer_if_needed();
-        self.cache
-            .push(Segment::summary(None, lines, gutter, spins));
     }
 
     fn push_live_segment(&mut self, lines: Vec<Line<'static>>, collapsed: bool) {
@@ -1445,7 +1469,7 @@ impl MessagesPanel {
                     return if self.expanded_folds.contains(&key) {
                         String::new()
                     } else {
-                        self.fold_search_text(key)
+                        self.view_group_search_text(key)
                     };
                 }
                 match seg.tool_id.as_deref() {
@@ -1458,33 +1482,6 @@ impl MessagesPanel {
                 .unwrap_or_default()
             })
             .collect()
-    }
-
-    /// A collapsed summary's rows have no segments, so their text rides along
-    /// on the summary instead.
-    fn fold_search_text(&self, key: usize) -> String {
-        let Some(fold) = self.folds.iter().find(|fold| fold.first_msg == key) else {
-            return String::new();
-        };
-        let end = fold.end_msg.min(self.messages.len());
-        let mut out = String::new();
-        for msg in &self.messages[fold.first_msg..end] {
-            let mut text = match &msg.role {
-                DisplayRole::Tool(_) => search_text_for(msg),
-                _ => message_search_text(msg),
-            };
-            if let Some(blocks) = msg
-                .tool_output
-                .as_deref()
-                .and_then(ToolOutput::instructions)
-            {
-                text.push('\n');
-                text.push_str(&instructions_search_text(blocks));
-            }
-            out.push_str(&text);
-            out.push('\n');
-        }
-        out
     }
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
@@ -1827,16 +1824,16 @@ impl MessagesPanel {
 
     /// Patches the row and the fold summary that stands in for it, if any.
     fn rebuild_tool_segment(&mut self, tool_id: &str) {
-        self.rebuild_tool_segment_inner(tool_id, true);
+        self.rebuild_tool_segment_inner(tool_id);
     }
 
     /// Content-only updates (output, body snapshots) leave a collapsed
     /// summary's counts and busy header alone.
     fn rebuild_tool_content(&mut self, tool_id: &str) {
-        self.rebuild_tool_segment_inner(tool_id, false);
+        self.rebuild_tool_segment_inner(tool_id);
     }
 
-    fn rebuild_tool_segment_inner(&mut self, tool_id: &str, summary: bool) {
+    fn rebuild_tool_segment_inner(&mut self, tool_id: &str) {
         let Some(msg_index) = self
             .messages
             .iter()
@@ -1844,25 +1841,8 @@ impl MessagesPanel {
         else {
             return;
         };
-        if self.compact
-            && let Some(fold_index) = self.fold_index_of(msg_index)
-        {
-            if !fold::is_foldable(&self.messages[msg_index]) {
-                self.invalidate_fold(fold_index, msg_index);
-                return;
-            }
-            let key = self.folds[fold_index].first_msg;
-            if !self.expanded_folds.contains(&key) {
-                if summary {
-                    self.rebuild_fold_summary(key);
-                }
-                return;
-            }
-            self.rebuild_tool_row(msg_index);
-            if summary {
-                self.rebuild_fold_summary(key);
-            }
-            return;
+        if self.view.is_some() {
+            self.view_state.mark_dirty(msg_index);
         }
         self.rebuild_tool_row(msg_index);
     }
@@ -1896,162 +1876,27 @@ impl MessagesPanel {
         }
     }
 
-    fn fold_index_of(&self, msg_index: usize) -> Option<usize> {
-        let index = self
-            .folds
-            .partition_point(|fold| fold.first_msg <= msg_index)
-            .checked_sub(1)?;
-        (msg_index < self.folds[index].end_msg).then_some(index)
-    }
-
-    fn invalidate_fold(&mut self, fold_index: usize, msg_index: usize) {
-        if self.folds[fold_index].first_msg == msg_index {
-            self.expanded_folds.remove(&msg_index);
-        }
-        self.rebuild_fold_cache(fold_index);
-    }
-
-    fn rebuild_fold_cache(&mut self, fold_index: usize) {
-        let (spacer_seg, first_msg) = {
-            let fold = &self.folds[fold_index];
-            (fold.spacer_seg, fold.first_msg)
-        };
-        self.cache.truncate_for_rebuild(spacer_seg, first_msg);
-        self.folds.truncate(fold_index);
-        self.rebuild_line_cache();
-        self.live_start = self.cache.len();
-    }
-
-    /// A new width re-fits every summary: the counts and the live detail are
-    /// cut when they are built, not when they are drawn.
     fn rebuild_summaries(&mut self) {
-        for i in 0..self.folds.len() {
-            let key = self.folds[i].first_msg;
-            self.rebuild_fold_summary(key);
-        }
-    }
-
-    fn rebuild_fold_summary(&mut self, key: usize) {
-        let Some(fold_index) = self.folds.iter().position(|fold| fold.first_msg == key) else {
-            return;
-        };
-        let live = self.contiguous_fold_key() == Some(key);
-        let (lines, gutter, spins, summary_seg) = {
-            let fold = &self.folds[fold_index];
-            let end = fold.end_msg.min(self.messages.len());
-            let messages = &self.messages[fold.first_msg..end];
-            let mut summary = fold::summarize_fold(messages);
-            if live && !self.streaming_thinking.is_empty() {
-                summary.thoughts += 1;
-                summary.finished += 1;
-                summary.live_thought = true;
-            }
-            let (lines, gutter, spins) = fold::summary_line(
-                &summary,
-                messages,
-                self.expanded_folds.contains(&key),
-                body_width(self.viewport_width),
-            );
-            (lines, gutter, spins, fold.summary_seg)
-        };
-        if let Some(seg) = self.cache.get_mut(summary_seg) {
-            *seg = Segment::summary(Some(key), lines, gutter, spins);
-        }
+        self.rebake_view_summaries();
     }
 
     fn rebuild_line_cache(&mut self) {
+        if self.view.is_some() && !self.view_state.inactive() {
+            self.rebuild_view();
+            return;
+        }
+        self.rebuild_full_rows();
+    }
+
+    fn rebuild_full_rows(&mut self) {
         let start = self.cache.msg_count();
         if !self.cache.needs_rebuild(self.messages.len()) {
             return;
         }
-        if self.compact {
-            self.rebuild_compact(start);
-        } else {
-            for i in start..self.messages.len() {
-                self.push_message_segment(i);
-            }
+        for i in start..self.messages.len() {
+            self.push_message_segment(i);
         }
         self.cache.mark_built(self.messages.len());
-    }
-
-    fn rebuild_compact(&mut self, start: usize) {
-        let start = self.close_last_fold_with_task_notices(start);
-        let mut plans = fold::fold_plan(&self.messages[start..], self.compact);
-        for plan in &mut plans {
-            plan.start += start;
-            plan.end += start;
-        }
-        let mut next_plan = 0;
-        let mut i = start;
-        if let Some(first) = plans.first()
-            && first.start == start
-            && self.folds.last().is_some_and(|fold| {
-                fold.end_msg == start
-                    && !self.messages[..start]
-                        .last()
-                        .is_some_and(fold::is_task_notice)
-            })
-        {
-            let end = first.end;
-            let key = self.folds.last().unwrap().first_msg;
-            self.folds.last_mut().unwrap().end_msg = end;
-            if self.expanded_folds.contains(&key) {
-                for i in first.clone() {
-                    self.push_message_segment(i);
-                }
-            }
-            self.rebuild_fold_summary(key);
-            next_plan = 1;
-            i = end;
-        }
-        while i < self.messages.len() {
-            if let Some(plan) = plans.get(next_plan).filter(|plan| plan.start == i) {
-                self.open_fold(plan.clone());
-                i = plan.end;
-                next_plan += 1;
-            } else {
-                self.push_message_segment(i);
-                i += 1;
-            }
-        }
-    }
-
-    /// A task notice appended right after a fold closes it, so the incremental
-    /// build must hand it to that fold instead of opening a row of its own.
-    fn close_last_fold_with_task_notices(&mut self, mut start: usize) -> usize {
-        while self.folds.last().is_some_and(|fold| fold.end_msg == start)
-            && self.messages.get(start).is_some_and(fold::is_task_notice)
-        {
-            let key = self.folds.last().unwrap().first_msg;
-            self.folds.last_mut().unwrap().end_msg = start + 1;
-            self.rebuild_fold_summary(key);
-            if self.expanded_folds.contains(&key) {
-                self.push_message_segment(start);
-            }
-            start += 1;
-        }
-        start
-    }
-
-    fn open_fold(&mut self, plan: Range<usize>) {
-        let spacer_seg = self.cache.len();
-        self.cache.push_spacer_if_needed();
-        let summary_seg = self.cache.len();
-        self.cache.push(Segment::default());
-        let key = plan.start;
-        let expanded = self.expanded_folds.contains(&key);
-        self.folds.push(fold::Fold {
-            first_msg: key,
-            end_msg: plan.end,
-            summary_seg,
-            spacer_seg,
-        });
-        if expanded {
-            for i in plan {
-                self.push_message_segment(i);
-            }
-        }
-        self.rebuild_fold_summary(key);
     }
 
     fn push_message_segment(&mut self, i: usize) {
@@ -2084,6 +1929,249 @@ impl MessagesPanel {
             seg.set_images(message_images(msg));
             self.cache.push(seg);
         }
+    }
+
+    /// Builds from the last applied layout when it still covers the
+    /// transcript, and otherwise asks the view for a suffix or a full one.
+    /// Until the first reply lands the full transcript stands in.
+    fn rebuild_view(&mut self) {
+        let Some(view) = self.view.clone() else {
+            return;
+        };
+        if self.messages.is_empty() {
+            self.view_state.covered = 0;
+            return;
+        }
+        if self.view_state.pending.is_some() {
+            if self.view_state.items.is_empty() {
+                self.rebuild_full_rows();
+            }
+            return;
+        }
+        let dirty = self.view_state.dirty_from.take();
+        let full = self.view_state.force_full || self.view_state.items.is_empty();
+        let start = if full {
+            0
+        } else {
+            match dirty.or_else(|| {
+                (self.messages.len() > self.view_state.covered).then_some(self.view_state.covered)
+            }) {
+                Some(dirty) => self.view_state.suffix_start(dirty),
+                None => {
+                    self.rebuild_full_rows();
+                    return;
+                }
+            }
+        };
+        let reason = if full {
+            if self.view_state.reason.is_empty() {
+                VIEW_LOAD
+            } else {
+                self.view_state.reason
+            }
+        } else if start >= self.view_state.covered {
+            VIEW_APPEND
+        } else {
+            VIEW_UPDATE
+        };
+        self.view_state.reason = "";
+        self.request_view_layout(&view, start, reason);
+        if self.view_state.items.is_empty() {
+            self.rebuild_full_rows();
+        }
+    }
+
+    fn request_view_layout(&mut self, view: &Arc<str>, start: usize, reason: &'static str) {
+        if start >= self.messages.len() {
+            return;
+        }
+        let rows = view::rows(&self.messages, start);
+        let end = start + rows.len();
+        let expanded = self
+            .view_state
+            .groups
+            .iter()
+            .filter(|group| self.expanded_folds.contains(&group.start_msg))
+            .map(|group| group.id.clone())
+            .collect();
+        let ctx = TranscriptCtx {
+            view: Arc::clone(view),
+            start: start + 1,
+            width: body_width(self.viewport_width),
+            reason,
+            live_thinking: !self.streaming_thinking.is_empty(),
+            session_id: self.session_id().map(|id| id.to_string()),
+            task_id: self.task_id().map(ToString::to_string),
+            expanded,
+        };
+        let generation = self.view_state.generation;
+        let rx = self
+            .lua_event_handle
+            .request_transcript_layout(ctx, Arc::new(rows));
+        self.view_state.pending = Some(PendingView {
+            rx,
+            start,
+            end,
+            generation,
+        });
+        self.view_state.force_full = false;
+    }
+
+    fn poll_view_layout(&mut self) -> Dirty {
+        let Some(pending) = self.view_state.pending.as_mut() else {
+            return Dirty::NO;
+        };
+        let reply = match pending.rx.try_recv() {
+            Ok(reply) => reply,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Dirty::NO,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                TranscriptLayoutReply::Failed(String::from("the Lua host is gone"))
+            }
+        };
+        let PendingView {
+            start,
+            end,
+            generation,
+            ..
+        } = self.view_state.pending.take().expect("pending view layout");
+        if generation != self.view_state.generation {
+            return Dirty::NO;
+        }
+        self.apply_view_reply(reply, start, end)
+    }
+
+    fn apply_view_reply(
+        &mut self,
+        reply: TranscriptLayoutReply,
+        start: usize,
+        end: usize,
+    ) -> Dirty {
+        let items = match reply {
+            TranscriptLayoutReply::Layout(items) => items,
+            TranscriptLayoutReply::Declined => {
+                self.abandon_view_layout();
+                return Dirty::YES;
+            }
+            TranscriptLayoutReply::Missing => return self.view_layout_failed(None, true),
+            TranscriptLayoutReply::Invalid(why) | TranscriptLayoutReply::Failed(why) => {
+                return self.view_layout_failed(Some(&why), false);
+            }
+        };
+        let dirty = self.view_state.dirty_from.take();
+        let seg_start = self.view_state.segment_start_for(start, self.cache.len());
+        self.cache.truncate_for_rebuild(seg_start, start);
+        self.view_state.items.retain(|item| item.end_msg < start);
+        self.view_state.groups.retain(|group| group.end_msg < start);
+        self.view_state.live_group = None;
+        for item in items {
+            self.push_view_item(item);
+        }
+        if let Some(dirty) = dirty.filter(|dirty| *dirty < start) {
+            self.view_state.mark_dirty(dirty);
+        }
+        self.view_state.covered = end;
+        self.cache.mark_built(end);
+        self.live_start = self.cache.len();
+        Dirty::YES
+    }
+
+    fn view_layout_failed(&mut self, problem: Option<&str>, missing: bool) -> Dirty {
+        self.view_state.failures += 1;
+        self.view_state.dirty_from = None;
+        self.view_state.covered = self.messages.len();
+        if missing
+            || self.view_state.failures >= MAX_VIEW_FAILURES
+            || self.view_state.items.is_empty()
+        {
+            self.abandon_view_layout();
+        }
+        if self.view_problem.is_none() {
+            let view = self.view.as_deref().unwrap_or_default();
+            let problem = problem.unwrap_or(MISSING_VIEW_PROBLEM);
+            self.view_problem = Some(format!("transcript view '{view}': {problem}"));
+        }
+        if missing || self.view_state.failures >= MAX_VIEW_FAILURES {
+            self.view_state.disabled = true;
+        }
+        Dirty::YES
+    }
+
+    fn abandon_view_layout(&mut self) {
+        self.view_state.items.clear();
+        self.view_state.groups.clear();
+        self.view_state.live_group = None;
+        self.view_state.covered = self.messages.len();
+        self.cache.clear();
+        self.rebuild_full_rows();
+        self.live_start = self.cache.len();
+    }
+
+    fn push_view_item(&mut self, item: TranscriptItem) {
+        let (start_msg, end_msg) = view::item_bounds(&item);
+        let seg_start = self.cache.len();
+        if let Some(group) = view::group(&item) {
+            self.cache.push_spacer_if_needed();
+            let summary_seg = self.cache.len();
+            let lines = view::snapshot_lines(&group.body);
+            let gutter = group.gutter.as_deref().map_or_else(Span::default, |text| {
+                Span::styled(text.to_owned(), view::span_style(&group.gutter_style))
+            });
+            let expanded = self.expanded_folds.contains(&start_msg);
+            let live = group.live && !expanded;
+            self.cache.push(Segment::summary(
+                Some(start_msg),
+                lines,
+                gutter,
+                group.gutter_spins,
+            ));
+            self.view_state.groups.push(view::ViewGroup {
+                id: group.id.clone(),
+                start_msg,
+                end_msg,
+                summary_seg,
+                body: group.body.clone(),
+                summary_text: view::snapshot_text(&group.body),
+            });
+            if live {
+                self.view_state.live_group = Some(start_msg);
+            }
+            if expanded {
+                for msg in start_msg..=end_msg {
+                    self.push_message_segment(msg);
+                }
+            }
+        } else {
+            self.push_message_segment(start_msg);
+        }
+        self.view_state.record_item(start_msg, end_msg, seg_start);
+    }
+
+    fn rebake_view_summaries(&mut self) {
+        let rebakes: Vec<(usize, Vec<Line<'static>>)> = self
+            .view_state
+            .groups
+            .iter()
+            .map(|group| (group.summary_seg, view::snapshot_lines(&group.body)))
+            .collect();
+        for (seg, lines) in rebakes {
+            if let Some(seg) = self.cache.get_mut(seg) {
+                seg.set_lines(lines);
+            }
+        }
+    }
+
+    fn view_group_search_text(&self, key: usize) -> String {
+        let Some(group) = self.view_state.group_at(key) else {
+            return String::new();
+        };
+        let end = group.end_msg.min(self.messages.len().saturating_sub(1));
+        let mut out = String::new();
+        for msg in &self.messages[group.start_msg..=end] {
+            out.push_str(&message_and_instruction_text(msg));
+            out.push('\n');
+        }
+        out.push_str(&group.summary_text);
+        out
     }
 
     /// Clamps the scroll position against the document end and applies the
@@ -2169,8 +2257,8 @@ impl MessagesPanel {
             return;
         };
         seg.stale = false;
-        if let Some(key) = seg.fold {
-            self.rebuild_fold_summary(key);
+        if seg.fold.is_some() {
+            self.rebake_view_summaries();
             return;
         }
         let Some(tid) = seg.tool_id.clone() else {
@@ -2261,6 +2349,22 @@ fn message_label(msg: &DisplayMessage, style: &RoleStyle) -> &'static str {
 /// Starts with the label the reader sees, so a query for "you>" or
 /// "thinking>" lands on it too. Collapsed thinking draws its header from the
 /// same label, so it needs no case of its own.
+fn message_and_instruction_text(msg: &DisplayMessage) -> String {
+    let mut text = match &msg.role {
+        DisplayRole::Tool(_) => search_text_for(msg),
+        _ => message_search_text(msg),
+    };
+    if let Some(blocks) = msg
+        .tool_output
+        .as_deref()
+        .and_then(ToolOutput::instructions)
+    {
+        text.push('\n');
+        text.push_str(&instructions_search_text(blocks));
+    }
+    text
+}
+
 fn message_search_text(msg: &DisplayMessage) -> String {
     if let DisplayRole::PluginItem(item) = &msg.role {
         return format!("{}{}", item.name, msg.text);

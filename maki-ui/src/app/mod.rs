@@ -61,7 +61,7 @@ use crate::components::{
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
@@ -75,7 +75,7 @@ use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
     InputMarks, InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key,
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
-    PluginReach, WinView, is_reserved,
+    PluginReach, TranscriptViewReader, WinView, is_reserved,
 };
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
@@ -160,6 +160,15 @@ const WORKFLOW_OFF_MSG: &str = "Workflow mode: off";
 const YOLO_ON_MSG: &str = "YOLO mode enabled";
 const YOLO_OFF_MSG: &str = "YOLO mode disabled";
 const BTW_USAGE_MSG: &str = "Usage: /btw <question>";
+const TRANSCRIPT_USAGE_MSG: &str = "Usage: /transcript [name|off|list]";
+const TRANSCRIPT_NO_VIEWS_MSG: &str = "No transcript views registered";
+const TRANSCRIPT_MISSING_VIEW_MSG: &str =
+    "Transcript view '{name}' is not registered; showing the full transcript";
+const TRANSCRIPT_ACTIVE_MARK: &str = "* ";
+const TRANSCRIPT_VIEW_OFF_ARG: &str = "none";
+const TRANSCRIPT_LIST_ARG: &str = "list";
+const TRANSCRIPT_OFF_ARG: &str = "off";
+pub(crate) const MAKI_COMPACT_VIEW: &str = "maki.compact";
 const AGENT_BUSY_MSG: &str = "Agent is busy, try again later";
 const SHELL_CD_REFUSED_MSG: &str = "Only /cd can change the working directory";
 const UNKNOWN_COMMAND_PREFIX: &str = "Unknown command:";
@@ -621,6 +630,15 @@ pub struct App {
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) lua_event_handle: EventHandle,
+    /// The active transcript view, app-wide and display-only.
+    pub(crate) transcript_view: Option<Arc<str>>,
+    /// What `/transcript` restores when toggled back on.
+    pub(crate) last_transcript_view: Option<Arc<str>>,
+    pub(crate) transcript_view_reader: TranscriptViewReader,
+    /// Survives a `/reload`, which rebuilds the app but keeps this slot.
+    pub(crate) transcript_selection: TranscriptSelectionSlot,
+    /// Last published view-name generation this app reacted to.
+    transcript_views_generation: u64,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
     /// model, and the event loop swaps the live one in on the first tick.
@@ -674,7 +692,16 @@ impl App {
         permissions: Arc<PermissionManager>,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
+        transcript_view_reader: TranscriptViewReader,
+        transcript_selection: TranscriptSelectionSlot,
     ) -> Self {
+        let stored = transcript_selection.load();
+        let transcript_view = if stored.explicit {
+            stored.view.clone()
+        } else {
+            configured_transcript_view(&ui_config)
+        };
+        drop(stored);
         scrollbar::set_enabled(ui_config.scrollbar);
         let state = SessionState::from_session(session, model, &storage);
         let typewriter = ui_config.typewriter_ms_per_char;
@@ -691,7 +718,7 @@ impl App {
         input_box
             .buffer
             .set_rules(RuleSet::with_plugins(&input_rules));
-        let app = Self {
+        let mut app = Self {
             chats: vec![Chat::new(
                 state.session.id,
                 None,
@@ -758,6 +785,11 @@ impl App {
             ui_config,
             permissions,
             lua_event_handle,
+            transcript_view: transcript_view.clone(),
+            last_transcript_view: transcript_view.clone(),
+            transcript_view_reader,
+            transcript_selection,
+            transcript_views_generation: 0,
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
             input_writer: InputWriter::Untouched,
@@ -774,6 +806,7 @@ impl App {
             mailbox: None,
             restoring: Arc::new(AtomicBool::new(false)),
         };
+        app.chats[0].set_transcript_view(app.transcript_view.clone());
         // The manager arrives forked from the prototype the process was
         // started with, so a tab that resumes or spawns blank runs on
         // `--yolo` until its own meta is read back here.
@@ -1869,8 +1902,121 @@ impl App {
                 true
             }),
             BuiltinAction::Background => self.move_to_background(None),
+            BuiltinAction::TranscriptToggle => self.toggle_transcript_view(),
         };
         (handled, vec![])
+    }
+
+    /// The selection is app-wide, so every chat follows it, including tabs
+    /// that opened after the pick. A view's layout failure is flashed once.
+    pub(crate) fn sync_transcript_views(&mut self) {
+        let snapshot = self.transcript_view_reader.load();
+        let generation = snapshot.generation;
+        let registered = self
+            .transcript_view
+            .as_ref()
+            .is_none_or(|view| snapshot.names().any(|name| name == view));
+        drop(snapshot);
+        if generation != self.transcript_views_generation {
+            self.transcript_views_generation = generation;
+            if !registered {
+                for chat in &mut self.chats {
+                    chat.reset_transcript_view_layout();
+                }
+            }
+        }
+        let mut problems = Vec::new();
+        for chat in &mut self.chats {
+            if chat.transcript_view() != self.transcript_view.as_ref() {
+                chat.set_transcript_view(self.transcript_view.clone());
+            }
+            problems.extend(chat.take_transcript_problem());
+        }
+        for problem in problems {
+            self.flash(problem);
+        }
+    }
+
+    pub(crate) fn set_transcript_view(&mut self, view: Option<Arc<str>>) {
+        if view.is_some() {
+            self.last_transcript_view = view.clone();
+        }
+        self.transcript_view = view;
+        self.transcript_selection
+            .store(Arc::new(TranscriptSelection {
+                explicit: true,
+                view: self.transcript_view.clone(),
+            }));
+        self.sync_transcript_views();
+    }
+
+    /// `/transcript` with no argument: off, then back to the last view.
+    pub(crate) fn toggle_transcript_view(&mut self) -> bool {
+        let view = if self.transcript_view.is_some() {
+            None
+        } else {
+            Some(
+                self.last_transcript_view
+                    .clone()
+                    .unwrap_or_else(|| Arc::from(MAKI_COMPACT_VIEW)),
+            )
+        };
+        self.set_transcript_view(view);
+        true
+    }
+
+    /// Selects a view by full name. A name nothing registered still becomes
+    /// the selection, so the transcript falls back to every row and the user
+    /// sees why.
+    pub(crate) fn select_transcript_view(&mut self, name: &str) -> bool {
+        let known = self
+            .transcript_view_reader
+            .load()
+            .names()
+            .any(|view| view.as_ref() == name);
+        if !known {
+            self.flash(TRANSCRIPT_MISSING_VIEW_MSG.replace("{name}", name));
+        }
+        self.set_transcript_view(Some(Arc::from(name)));
+        known
+    }
+
+    pub(crate) fn cmd_transcript(&mut self, args: &str) {
+        match args.trim() {
+            "" => {
+                let _ = self.toggle_transcript_view();
+            }
+            TRANSCRIPT_OFF_ARG | TRANSCRIPT_VIEW_OFF_ARG => self.set_transcript_view(None),
+            TRANSCRIPT_LIST_ARG => self.list_transcript_views(),
+            name if name.starts_with('/') => {
+                self.flash(TRANSCRIPT_USAGE_MSG.into());
+            }
+            name => {
+                let _ = self.select_transcript_view(name);
+            }
+        }
+    }
+
+    fn list_transcript_views(&mut self) {
+        let snapshot = self.transcript_view_reader.load();
+        let mut names: Vec<&str> = snapshot.names().map(AsRef::as_ref).collect();
+        if names.is_empty() {
+            self.flash(TRANSCRIPT_NO_VIEWS_MSG.into());
+            return;
+        }
+        names.sort_unstable();
+        let active = self.transcript_view.as_deref();
+        let listing: Vec<String> = names
+            .into_iter()
+            .map(|name| {
+                if active == Some(name) {
+                    format!("{TRANSCRIPT_ACTIVE_MARK}{name}")
+                } else {
+                    name.to_owned()
+                }
+            })
+            .collect();
+        self.flash(listing.join(", "));
     }
 
     /// The input actions skip the mode check the keys make. The mode decides
@@ -2846,4 +2992,29 @@ fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
         chat.scroll_to_segment(i);
     }
     chat.set_highlight_segment(idx);
+}
+
+/// The view `ui.transcript_view` names, falling back to the legacy
+/// `ui.compact_transcript` boolean only when nothing explicit is set.
+pub(crate) fn configured_transcript_view(ui: &UiConfig) -> Option<Arc<str>> {
+    let configured = ui.transcript_view.trim();
+    if !configured.is_empty() {
+        return (configured != TRANSCRIPT_VIEW_OFF_ARG).then(|| Arc::from(configured));
+    }
+    ui.compact_transcript.then(|| Arc::from(MAKI_COMPACT_VIEW))
+}
+
+/// The transcript view picked at runtime, kept beside the app so a
+/// `/reload` that rebuilds the app does not lose it. `explicit` separates a
+/// user turning every view off from nobody having picked one yet.
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptSelection {
+    pub explicit: bool,
+    pub view: Option<Arc<str>>,
+}
+
+pub type TranscriptSelectionSlot = Arc<ArcSwap<TranscriptSelection>>;
+
+pub fn transcript_selection_slot() -> TranscriptSelectionSlot {
+    Arc::new(ArcSwap::from_pointee(TranscriptSelection::default()))
 }

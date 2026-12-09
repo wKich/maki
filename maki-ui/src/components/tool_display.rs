@@ -243,12 +243,6 @@ fn spans_width(spans: &[Span]) -> usize {
         .sum()
 }
 
-/// The columns [`append_right_info`] needs for {usage} alone: its text, the
-/// space that keeps it off the body and the row's right margin.
-pub fn usage_columns(usage: Option<&str>) -> usize {
-    usage.map_or(0, |text| UnicodeWidthStr::width(text) + 2)
-}
-
 /// Right-aligns the hint, usage and timestamp on the header line. Whole
 /// pieces are dropped from the left (hint, then usage) when there is no room
 /// for all of them, so the header text never moves and nothing wraps.

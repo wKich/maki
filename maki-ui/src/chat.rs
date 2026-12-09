@@ -411,6 +411,22 @@ impl Chat {
         self.messages_panel.scroll_to_segment(segment_index);
     }
 
+    pub(crate) fn set_transcript_view(&mut self, view: Option<Arc<str>>) {
+        self.messages_panel.set_view(view);
+    }
+
+    pub(crate) fn transcript_view(&self) -> Option<&Arc<str>> {
+        self.messages_panel.active_view()
+    }
+
+    pub(crate) fn take_transcript_problem(&mut self) -> Option<String> {
+        self.messages_panel.take_view_problem()
+    }
+
+    pub(crate) fn reset_transcript_view_layout(&mut self) {
+        self.messages_panel.reset_view_layout();
+    }
+
     pub fn restore_scroll(&mut self, scroll: ScrollPos, auto_scroll: bool) {
         self.messages_panel.restore_scroll(scroll, auto_scroll);
     }
