@@ -150,6 +150,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "code_execution",
+    "compact",
     "compaction",
     "completion",
     "deepseek",
@@ -194,6 +195,7 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
 /// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
 /// register no tool, so their names stay free for MCP servers and are not valid tool names.
 pub const NON_TOOL_BUILTINS: &[&str] = &[
+    "compact",
     "compaction",
     "completion",
     "languages",
@@ -831,6 +833,7 @@ pub struct UiFileConfig {
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
     pub compact_transcript: Option<bool>,
+    pub transcript_view: Option<String>,
     #[merge(nested_option)]
     pub tool_output_lines: Option<ToolOutputLinesFile>,
     pub max_input_lines: Option<u32>,
@@ -1437,9 +1440,17 @@ pub struct UiConfig {
 
     #[config(
         default = false,
-        desc = "Compact transcript: fold runs of thinking, tool calls, and background task results into one activity summary. Off shows every row; click a summary to expand it"
+        desc = "Compact transcript: select the bundled `maki.compact` view, which folds runs of thinking, tool calls, and background task results into one activity summary. `ui.transcript_view` takes precedence"
     )]
     pub compact_transcript: bool,
+
+    #[config(
+        default = String::new(),
+        ty = "String",
+        default_doc = "empty",
+        desc = "Active transcript view by full name, like `maki.compact` or `user.quiet`; `none` shows every row. Empty falls back to `ui.compact_transcript`"
+    )]
+    pub transcript_view: String,
 
     #[config(skip, default = "None")]
     pub theme: Option<ThemePair>,
@@ -1472,6 +1483,7 @@ impl UiConfig {
             transparent_background: f.transparent_background.unwrap_or(false),
             clock_format: f.clock_format.unwrap_or_default(),
             compact_transcript: f.compact_transcript.unwrap_or_default(),
+            transcript_view: f.transcript_view.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
         }
@@ -5086,6 +5098,14 @@ mod tests {
             raw.into_config(&[]).unwrap().ui.compact_transcript,
             expected
         );
+    }
+
+    #[test_case("", "" ; "defaults_to_empty")]
+    #[test_case("transcript_view = \"maki.compact\"", "maki.compact" ; "parses_a_view")]
+    #[test_case("transcript_view = \"none\"", "none" ; "parses_off")]
+    fn transcript_view(ui: &str, expected: &str) {
+        let raw: RawConfig = toml::from_str(&format!("[ui]\n{ui}\n")).unwrap();
+        assert_eq!(raw.into_config(&[]).unwrap().ui.transcript_view, expected);
     }
 
     #[test]
