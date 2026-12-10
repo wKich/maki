@@ -13958,12 +13958,17 @@ fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
 #[test]
 fn transcript_views_leave_the_session_payload_unchanged() {
     let (_full_tmp, _full_dir, _full_writer, mut full) = tempdir_app();
+    let (_compact_tmp, _compact_dir, _compact_writer, mut compact) =
+        tempdir_app_with_ui_config(UiConfig {
+            transcript_view: "maki.compact".into(),
+            ..UiConfig::default()
+        });
     let (_view_tmp, _view_dir, _view_writer, mut selected) = tempdir_app_with_ui_config(UiConfig {
         transcript_view: "user.quiet".into(),
         ..UiConfig::default()
     });
 
-    for app in [&mut full, &mut selected] {
+    for app in [&mut full, &mut compact, &mut selected] {
         app.status = Status::Streaming;
         app.run_id = 1;
         app.update(agent_msg(tool_start("t1", BASH_TOOL_NAME)));
@@ -13981,6 +13986,10 @@ fn transcript_views_leave_the_session_payload_unchanged() {
 
     let expected = serde_json::to_value(full.export().messages.as_ref()).unwrap();
     assert_eq!(
+        serde_json::to_value(compact.export().messages.as_ref()).unwrap(),
+        expected
+    );
+    assert_eq!(
         serde_json::to_value(selected.export().messages.as_ref()).unwrap(),
         expected
     );
@@ -13990,13 +13999,27 @@ fn transcript_views_leave_the_session_payload_unchanged() {
         images: Vec::new(),
     };
     let full_input = full.build_agent_input(&prompt);
-    let selected_input = selected.build_agent_input(&prompt);
-    assert_eq!(selected_input.message, full_input.message);
-    assert_eq!(selected_input.mode, full_input.mode);
-    assert_eq!(selected_input.preamble, full_input.preamble);
-    assert_eq!(selected_input.workflow, full_input.workflow);
-    assert_eq!(selected_input.thinking, full_input.thinking);
-    assert_eq!(selected_input.fast, full_input.fast);
+    let compact_input = compact.build_agent_input(&prompt);
+    assert_eq!(compact_input.message, full_input.message);
+    assert_eq!(compact_input.mode, full_input.mode);
+    assert_eq!(compact_input.preamble, full_input.preamble);
+    assert_eq!(compact_input.workflow, full_input.workflow);
+    assert_eq!(compact_input.thinking, full_input.thinking);
+    assert_eq!(compact_input.fast, full_input.fast);
+}
+
+#[test]
+fn transcript_view_selects_the_bundled_view() {
+    let (_tmp, _dir, _writer, app) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: "maki.compact".into(),
+        ..UiConfig::default()
+    });
+
+    assert_eq!(app.transcript_view.as_deref(), Some("maki.compact"));
+    assert_eq!(
+        app.chats[0].transcript_view().map(AsRef::as_ref),
+        Some("maki.compact")
+    );
 }
 
 #[test_case("", None ; "empty_shows_every_row")]

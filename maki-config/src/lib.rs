@@ -103,6 +103,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "code_execution",
+    "compact",
     "completion",
     "deepseek",
     "edit",
@@ -144,7 +145,7 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
 
 /// The [`DEFAULT_BUILTINS`] that only add UI or commands and register no tool,
 /// so their names stay free for MCP servers and are not valid tool names.
-pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "sessions", "thinking"];
+pub const NON_TOOL_BUILTINS: &[&str] = &["compact", "completion", "sessions", "thinking"];
 
 /// Tools the edit plugin provides alongside `edit`, toggled through its options.
 pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"];
@@ -1289,7 +1290,7 @@ pub struct UiConfig {
         default = String::new(),
         ty = "String",
         default_doc = "empty",
-        desc = "Active transcript view by full name, like `user.quiet`; empty or `none` shows every row"
+        desc = "Active transcript view by full name, like `maki.compact` or `user.quiet`; empty or `none` shows every row"
     )]
     pub transcript_view: String,
 
@@ -4084,7 +4085,7 @@ mod tests {
     }
 
     #[test_case("", "" ; "defaults_to_empty")]
-    #[test_case("transcript_view = \"user.quiet\"", "user.quiet" ; "parses_a_view")]
+    #[test_case("transcript_view = \"maki.compact\"", "maki.compact" ; "parses_a_view")]
     #[test_case("transcript_view = \"none\"", "none" ; "parses_off")]
     fn transcript_view(ui: &str, expected: &str) {
         let raw: RawConfig = toml::from_str(&format!("[ui]\n{ui}\n")).unwrap();

@@ -10150,6 +10150,24 @@ function ToolView.restore(output: string, opts: Opts?): Buf
 function ToolView.restore_markdown(output: string, is_error: boolean?, opts: Opts): Buf
 ```
 
+### `require("maki.transcript")`
+
+```lua
+--!strict
+-- The bundled compact transcript view: runs of thinking and tool calls fold
+-- into one summary, and a background task's result notice closes the run it
+-- follows. Kept beside the plugin rather than inside it so a user's view can
+-- reuse the counting and label rules.
+function Transcript.is_foldable(row): boolean
+function Transcript.is_task_notice(row): boolean
+function Transcript.category_text(summary): string
+
+--- The compact view's `layout`. Groups maximal runs of thinking and tool
+--- rows, absorbs task notices that close a run, and hands every other row
+--- through.
+function Transcript.layout(rows, ctx)
+```
+
 ### `require("maki.truncate")`
 
 ```lua

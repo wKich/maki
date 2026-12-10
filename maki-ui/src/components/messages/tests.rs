@@ -8,7 +8,7 @@ use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{DocPos, Selection, SelectionZone};
 use crate::theme::Theme;
 use crate::wrap;
-use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
+use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
     GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
@@ -3682,6 +3682,203 @@ fn click_segment(panel: &mut MessagesPanel, seg: usize) -> ClickOutcome {
     )
 }
 
+/// The bundled `maki.compact` provider's behavior matrix, run through the
+/// real Lua thread and the public transcript view API.
+mod compact_view_matrix {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use maki_agent::tools::ToolRegistry;
+    use maki_lua::{PluginHost, TranscriptCtx, TranscriptItem, TranscriptLayoutReply};
+
+    use super::super::view;
+    use super::*;
+
+    const WIDTH: u16 = VIEW_WIDTH - 2;
+    const NARROW: u16 = 18;
+    const USAGE: &str = "10 tokens";
+    const COMMAND: &str = "cargo nextest run -p maki-ui";
+    const HEADER: &str = "run";
+
+    fn tool(name: &str, status: ToolStatus) -> DisplayMessage {
+        DisplayMessage::new(
+            DisplayRole::Tool(Box::new(ToolRole {
+                id: name.into(),
+                status,
+                name: Arc::from(name),
+            })),
+            HEADER.into(),
+        )
+    }
+
+    fn bash(command: &str) -> DisplayMessage {
+        let mut msg = tool(BASH_TOOL_NAME, ToolStatus::InProgress);
+        msg.tool_raw_input = Some(Arc::new(serde_json::json!({ "command": command })));
+        msg
+    }
+
+    fn thinking() -> DisplayMessage {
+        DisplayMessage::new(DisplayRole::Thinking, "thought".into())
+    }
+
+    fn task_notice() -> DisplayMessage {
+        let mut msg = DisplayMessage::new(DisplayRole::Notice, "task done".into());
+        msg.task_end = Some(BackgroundOutcome::Done);
+        msg
+    }
+
+    fn layout(
+        messages: &[DisplayMessage],
+        width: u16,
+        live: bool,
+        expanded: Vec<String>,
+    ) -> Vec<TranscriptItem> {
+        let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+        let ctx = TranscriptCtx {
+            view: Arc::from("maki.compact"),
+            start: 1,
+            width,
+            reason: "load",
+            live_thinking: live,
+            expanded,
+            ..Default::default()
+        };
+        let rx = host
+            .event_handle()
+            .request_transcript_layout(ctx, Arc::new(view::rows(messages, 0)));
+        match maki_lua::test_support::wait_reply(rx, Duration::from_secs(10)).unwrap() {
+            TranscriptLayoutReply::Layout(items) => items,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn group_bounds(items: &[TranscriptItem]) -> Vec<(usize, usize)> {
+        items
+            .iter()
+            .filter_map(view::group)
+            .map(|group| (group.first, group.last))
+            .collect()
+    }
+
+    fn summary(items: &[TranscriptItem], position: usize) -> String {
+        let group = view::group(&items[position]).expect("group");
+        view::snapshot_lines(&group.body)
+            .iter()
+            .map(line_text)
+            .collect()
+    }
+
+    #[test]
+    fn counts_edit_thoughts_reads_tools() {
+        let messages = vec![
+            tool(BASH_TOOL_NAME, ToolStatus::Success),
+            tool(BASH_TOOL_NAME, ToolStatus::Success),
+            tool(WRITE_TOOL_NAME, ToolStatus::Success),
+            thinking(),
+            thinking(),
+            thinking(),
+            tool("read", ToolStatus::Success),
+            tool("read", ToolStatus::Success),
+            tool("read", ToolStatus::Success),
+            tool("read", ToolStatus::Success),
+            tool("glob", ToolStatus::Success),
+            tool(TASK_TOOL_NAME, ToolStatus::Success),
+        ];
+        let items = layout(&messages, WIDTH, false, Vec::new());
+        assert_eq!(group_bounds(&items), [(1, 12)]);
+        assert_eq!(
+            summary(&items, 0),
+            "2 commands, 1 edit, 3 thoughts, 4 reads, 2 tools"
+        );
+    }
+
+    #[test]
+    fn a_running_tool_names_itself_and_counts_parallel_ones() {
+        let messages = vec![
+            tool("read", ToolStatus::Success),
+            tool("read", ToolStatus::InProgress),
+            bash(COMMAND),
+        ];
+        let items = layout(&messages, WIDTH, false, Vec::new());
+        assert_eq!(summary(&items, 0), format!("1 read · bash (+1)> {COMMAND}"));
+    }
+
+    #[test]
+    fn a_narrow_row_gives_up_the_counts() {
+        let messages = vec![tool("read", ToolStatus::Success), bash(COMMAND)];
+        let items = layout(&messages, NARROW, false, Vec::new());
+        assert_eq!(summary(&items, 0), "bash> cargo nexte…");
+    }
+
+    #[test]
+    fn usage_is_right_aligned() {
+        let mut msg = tool("read", ToolStatus::Success);
+        msg.turn_usage = Some(USAGE.into());
+        let items = layout(&[msg], WIDTH, false, Vec::new());
+        let body = summary(&items, 0);
+        assert!(body.starts_with("1 read"), "{body}");
+        assert!(body.ends_with(USAGE), "{body}");
+        assert_eq!(body.len(), usize::from(WIDTH) - 1);
+    }
+
+    #[test]
+    fn a_task_notice_closes_its_run() {
+        let messages = vec![
+            tool(BASH_TOOL_NAME, ToolStatus::Success),
+            task_notice(),
+            task_notice(),
+            tool("read", ToolStatus::Success),
+        ];
+        let items = layout(&messages, WIDTH, false, Vec::new());
+        assert_eq!(group_bounds(&items), [(1, 3), (4, 4)]);
+        assert_eq!(summary(&items, 0), "1 command");
+        assert_eq!(summary(&items, 1), "1 read");
+    }
+
+    #[test]
+    fn a_live_thought_joins_the_last_run() {
+        let messages = vec![tool("read", ToolStatus::Success)];
+        let items = layout(&messages, WIDTH, true, Vec::new());
+        assert_eq!(summary(&items, 0), "1 thought, 1 read");
+        assert!(view::group(&items[0]).expect("group").live);
+    }
+
+    #[test]
+    fn an_expanded_run_drops_the_detail() {
+        let messages = vec![tool("read", ToolStatus::Success), bash(COMMAND)];
+        let items = layout(&messages, WIDTH, false, vec!["run:1".into()]);
+        assert_eq!(summary(&items, 0), "1 read");
+        let group = view::group(&items[0]).expect("group");
+        assert_eq!(group.gutter.as_deref(), Some("− "));
+        assert!(!group.live);
+    }
+
+    #[test]
+    fn instructions_are_counted_once() {
+        let mut first = tool("read", ToolStatus::Success);
+        first.tool_output = Some(Arc::new(ToolOutput::Plain(maki_agent::TextOutput {
+            text: String::new(),
+            instructions: Some(vec![maki_agent::InstructionBlock {
+                path: "AGENTS.md".into(),
+                content: String::new(),
+            }]),
+            state: None,
+            loaded_tools: Vec::new(),
+            images: Vec::new(),
+        })));
+        let messages = vec![first.clone(), first];
+        let items = layout(&messages, WIDTH, false, Vec::new());
+        assert_eq!(summary(&items, 0), "2 reads, 1 instruction");
+    }
+}
+
 /// A transcript view's items drive the same segment cache, expansion, search
 /// and scroll behavior the compact fold had.
 mod view_mode {
@@ -3741,6 +3938,36 @@ mod view_mode {
         panel.tool_done(done("t2"));
     }
 
+    #[tokio::test]
+    async fn a_real_provider_lays_out_the_transcript() {
+        let host = maki_lua::PluginHost::with_all_builtins(Arc::new(
+            maki_agent::tools::ToolRegistry::new(),
+        ))
+        .unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from("maki.compact")));
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if panel.tick().take() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the bundled view laid out");
+
+        assert_eq!(panel.view_state.items.len(), 2, "items");
+        assert!(panel.expanded_folds.is_empty(), "nothing expanded");
+        assert!(panel.cache.find_by_tool_id("t1").is_none(), "collapsed");
+        let text = view_text(&mut panel);
+        assert!(text.contains("2 commands"), "{text}");
+        assert!(!text.contains(HIDDEN_NEEDLE), "{text}");
+    }
+
     #[test]
     fn a_new_row_requests_a_suffix_from_its_group() {
         let (handle, probe) = maki_lua::test_support::probed_event_handle();
@@ -3764,11 +3991,11 @@ mod view_mode {
     }
 
     #[tokio::test]
-    async fn a_missing_view_falls_back_to_full() {
+    async fn a_missing_compact_provider_falls_back_to_full() {
         let host =
             maki_lua::PluginHost::new(Arc::new(maki_agent::tools::ToolRegistry::new())).unwrap();
         let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
-        panel.set_view(Some(Arc::from(VIEW)));
+        panel.set_view(Some(Arc::from("maki.compact")));
         two_tools(&mut panel);
         render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
 
@@ -3786,7 +4013,47 @@ mod view_mode {
         assert!(panel.view_state.disabled);
         assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
         let problem = panel.take_view_problem().expect("a warning");
-        assert!(problem.contains(VIEW), "{problem}");
+        assert!(problem.contains("maki.compact"), "{problem}");
+    }
+
+    #[tokio::test]
+    async fn unloading_the_active_view_falls_back_to_full() {
+        let host = maki_lua::PluginHost::with_all_builtins(Arc::new(
+            maki_agent::tools::ToolRegistry::new(),
+        ))
+        .unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from("maki.compact")));
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if panel.tick().take() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the view laid out");
+        assert!(!panel.view_state.items.is_empty());
+
+        host.unload("compact").unwrap();
+        panel.reset_view_layout();
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if panel.tick().take() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the missing view answered");
+
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
     }
 
     #[test]

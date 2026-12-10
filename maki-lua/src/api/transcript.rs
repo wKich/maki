@@ -927,6 +927,16 @@ mod tests {
     }
 
     #[test]
+    fn the_bundled_compact_view_is_published() {
+        let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+        assert!(
+            names(&host).contains(&"maki.compact".to_string()),
+            "{:?}",
+            names(&host)
+        );
+    }
+
+    #[test]
     fn a_view_registers_without_session_read() {
         let host = new_host();
         host.load_source_with_permissions(PACKAGE, &register(VIEW), PluginPermissions::denied())
