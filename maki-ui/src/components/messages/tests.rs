@@ -19,7 +19,7 @@ use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
 use std::collections::HashSet;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -2974,11 +2974,20 @@ fn row_of(terminal: &ratatui::Terminal<TestBackend>, text: &str) -> u16 {
 fn style_of(terminal: &ratatui::Terminal<TestBackend>, text: &str) -> Style {
     let buf = terminal.backend().buffer();
     let y = row_of(terminal, text);
-    let row: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol()))
-        .collect();
-    let col = row.find(text).expect("row_of found the text");
-    buf.cell((col as u16, y)).unwrap().style()
+    let mut row = String::new();
+    let mut starts = Vec::with_capacity(usize::from(buf.area.width));
+    for x in 0..buf.area.width {
+        starts.push((row.len(), x));
+        row.push_str(buf.cell((x, y)).unwrap().symbol());
+    }
+    let byte = row.find(text).expect("row_of found the text");
+    let col = starts
+        .iter()
+        .rev()
+        .find(|(start, _)| *start <= byte)
+        .unwrap()
+        .1;
+    buf.cell((col, y)).unwrap().style()
 }
 
 const USER_BG_THEME: &str = r##"
@@ -3645,4 +3654,367 @@ fn tool_output_wraps_behind_the_gutter_and_copies_without_it() {
         copied.lines().all(|l| !l.starts_with(' ')),
         "copy kept the gutter: {copied:?}"
     );
+}
+
+fn segment_text(panel: &MessagesPanel, seg: usize) -> String {
+    panel
+        .cache
+        .get(seg)
+        .expect("segment missing")
+        .lines()
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn click_row(panel: &mut MessagesPanel, row: u16) -> ClickOutcome {
+    panel.handle_click(row, 0, Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT))
+}
+
+fn click_segment(panel: &mut MessagesPanel, seg: usize) -> ClickOutcome {
+    render(panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let row = seg_start_row(panel, seg);
+    let scroll = seg_start_row(panel, panel.scroll.seg) + u32::from(panel.scroll.row);
+    click_row(
+        panel,
+        u16::try_from(row - scroll).expect("segment must be on screen"),
+    )
+}
+
+/// A transcript view's items drive the same segment cache, expansion, search
+/// and scroll behavior the compact fold had.
+mod view_mode {
+    use std::sync::Arc;
+
+    use maki_lua::{TranscriptGroup, TranscriptItem, TranscriptLayoutReply};
+    use tokio::sync::oneshot;
+
+    use super::super::view::PendingView;
+    use super::*;
+
+    const VIEW: &str = "test.view";
+    const SUMMARY: &str = "2 tools";
+    const GUTTER: &str = "● ";
+    const HIDDEN_NEEDLE: &str = "hidden-needle";
+
+    fn view_panel() -> MessagesPanel {
+        let mut panel =
+            MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+        panel.set_view(Some(Arc::from(VIEW)));
+        panel
+    }
+
+    fn message_item(index: usize) -> TranscriptItem {
+        TranscriptItem::Message { index }
+    }
+
+    fn group_item(id: &str, first: usize, last: usize) -> TranscriptItem {
+        TranscriptItem::Group(TranscriptGroup {
+            id: id.into(),
+            first,
+            last,
+            body: maki_agent::BufferSnapshot::plain_text(SUMMARY.into()),
+            gutter: Some(GUTTER.into()),
+            gutter_style: SpanStyle::Named("tool_success".into()),
+            gutter_spins: false,
+            live: false,
+        })
+    }
+
+    fn apply(panel: &mut MessagesPanel, items: Vec<TranscriptItem>, start: usize) {
+        let end = panel.message_count();
+        assert_eq!(
+            panel.apply_view_reply(TranscriptLayoutReply::Layout(items), start, end),
+            Dirty::YES
+        );
+    }
+
+    fn two_tools(panel: &mut MessagesPanel) {
+        panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        panel.tool_done(ToolDoneEvent {
+            output: Arc::new(ToolOutput::Plain(HIDDEN_NEEDLE.into())),
+            ..done("t1")
+        });
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        panel.tool_done(done("t2"));
+    }
+
+    #[test]
+    fn a_new_row_requests_a_suffix_from_its_group() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)));
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 1)));
+
+        panel.view_state.pending = None;
+        let end = panel.message_count();
+        let _ = panel.apply_view_reply(
+            TranscriptLayoutReply::Layout(vec![group_item("run:1", 1, 1)]),
+            0,
+            end,
+        );
+
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+    }
+
+    #[tokio::test]
+    async fn a_missing_view_falls_back_to_full() {
+        let host =
+            maki_lua::PluginHost::new(Arc::new(maki_agent::tools::ToolRegistry::new())).unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from(VIEW)));
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if panel.tick().take() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the missing view answered");
+
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+        let problem = panel.take_view_problem().expect("a warning");
+        assert!(problem.contains(VIEW), "{problem}");
+    }
+
+    #[test]
+    fn resetting_the_view_layout_reasks() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        panel.view_state.disabled = true;
+
+        panel.reset_view_layout();
+
+        assert!(panel.view_state.items.is_empty());
+        assert!(!panel.view_state.disabled);
+        assert!(panel.view_state.force_full);
+        assert!(panel.cache.segments().is_empty());
+    }
+
+    #[test]
+    fn a_layout_maps_items_to_segments() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let text = view_text(&mut panel);
+        assert!(text.contains("hello"), "{text}");
+        assert!(text.contains(SUMMARY), "{text}");
+        assert!(text.contains(GUTTER), "{text}");
+    }
+
+    #[test]
+    fn expanding_inserts_the_hidden_rows() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let items = vec![message_item(1), group_item("run:2", 2, 3)];
+        apply(&mut panel, items.clone(), 0);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert!(!view_text(&mut panel).contains(HIDDEN_NEEDLE));
+
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.fold == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, items, 1);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn collapsing_hides_them_again() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let items = vec![message_item(1), group_item("run:2", 2, 3)];
+        apply(&mut panel, items.clone(), 0);
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.fold == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, items.clone(), 1);
+        assert!(panel.cache.find_by_tool_id("t1").is_some(), "rows inserted");
+
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.fold == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, items, 1);
+        assert!(panel.cache.find_by_tool_id("t1").is_none(), "rows removed");
+        let text = view_text(&mut panel);
+        assert!(!text.contains(HIDDEN_NEEDLE), "{text}");
+    }
+
+    #[test]
+    fn search_reaches_hidden_rows_and_the_summary() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let texts = panel.segment_search_texts();
+        let summary = texts
+            .iter()
+            .find(|text| text.contains(SUMMARY))
+            .expect("summary text");
+        assert!(summary.contains(HIDDEN_NEEDLE), "{summary:?}");
+    }
+
+    #[test]
+    fn expanding_while_pinned_releases_the_bottom_pin() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert!(panel.auto_scroll);
+        panel.toggle_fold(1);
+        assert!(!panel.auto_scroll);
+    }
+
+    #[test]
+    fn a_suffix_reply_keeps_the_prefix_segments() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let prefix = segment_text(&panel, 0);
+        let len_before = panel.cache.len();
+
+        apply(&mut panel, vec![group_item("run:2", 2, 3)], 1);
+        assert_eq!(segment_text(&panel, 0), prefix);
+        assert_eq!(panel.cache.len(), len_before);
+    }
+
+    #[test]
+    fn a_stale_reply_cannot_overwrite_a_newer_layout() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let (tx, rx) = oneshot::channel();
+        let generation = panel.view_state.generation;
+        panel.view_state.pending = Some(PendingView {
+            rx,
+            start: 0,
+            end: panel.message_count(),
+            generation,
+        });
+        panel.view_state.generation += 1;
+        tx.send(TranscriptLayoutReply::Layout(vec![message_item(1)]))
+            .unwrap();
+        assert_eq!(panel.poll_view_layout(), Dirty::NO);
+        assert!(panel.view_state.items.is_empty());
+    }
+
+    #[test]
+    fn rapid_events_coalesce_to_one_request() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)));
+        panel.push(DisplayMessage::new(DisplayRole::Assistant, "one".into()));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv(), Some(("layout", Vec::new())));
+
+        panel.push(DisplayMessage::new(DisplayRole::Assistant, "two".into()));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(
+            probe.try_recv(),
+            None,
+            "a second request while one is in flight"
+        );
+    }
+
+    #[test]
+    fn a_first_layout_failure_falls_back_to_the_full_transcript() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let end = panel.message_count();
+        assert_eq!(
+            panel.apply_view_reply(TranscriptLayoutReply::Failed("boom".into()), 0, end),
+            Dirty::YES
+        );
+        assert!(panel.view_state.items.is_empty());
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+        assert!(panel.take_view_problem().is_some());
+
+        for _ in 0..MAX_VIEW_FAILURES {
+            let end = panel.message_count();
+            let _ = panel.apply_view_reply(TranscriptLayoutReply::Failed("boom".into()), 0, end);
+        }
+        assert!(panel.view_state.disabled);
+    }
+
+    #[test]
+    fn a_later_failure_keeps_the_previous_layout() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let end = panel.message_count();
+        let _ = panel.apply_view_reply(TranscriptLayoutReply::Failed("boom".into()), 1, end);
+        let text = view_text(&mut panel);
+        assert!(text.contains(SUMMARY));
+        assert!(!text.contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn a_missing_view_falls_back_and_warns() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let end = panel.message_count();
+        assert_eq!(
+            panel.apply_view_reply(TranscriptLayoutReply::Missing, 0, end),
+            Dirty::YES
+        );
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+        let problem = panel.take_view_problem().expect("a warning");
+        assert!(problem.contains(VIEW), "{problem}");
+    }
+
+    #[test]
+    fn a_declined_layout_falls_back_for_that_call() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let end = panel.message_count();
+        let _ = panel.apply_view_reply(TranscriptLayoutReply::Declined, 0, end);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
 }

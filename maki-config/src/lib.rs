@@ -703,6 +703,7 @@ pub struct UiFileConfig {
     pub thinking_lines: Option<ThinkingLines>,
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
+    pub transcript_view: Option<String>,
     #[merge(nested_option)]
     pub tool_output_lines: Option<ToolOutputLinesFile>,
     pub max_input_lines: Option<u32>,
@@ -1284,6 +1285,14 @@ pub struct UiConfig {
     #[config(default = ClockFormat::System, ty = "String", default_doc = "system", desc = "Clock format for timestamps: \"12h\", \"24h\", or \"system\" (follow the OS preference, 24h when unknown)")]
     pub clock_format: ClockFormat,
 
+    #[config(
+        default = String::new(),
+        ty = "String",
+        default_doc = "empty",
+        desc = "Active transcript view by full name, like `user.quiet`; empty or `none` shows every row"
+    )]
+    pub transcript_view: String,
+
     #[config(skip, default = "None")]
     pub theme: Option<ThemePair>,
 
@@ -1313,6 +1322,7 @@ impl UiConfig {
                 .thinking_lines
                 .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
             clock_format: f.clock_format.unwrap_or_default(),
+            transcript_view: f.transcript_view.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
         }
@@ -4071,6 +4081,14 @@ mod tests {
     fn thinking_lines_rejects_below_minus_one() {
         let err = toml::from_str::<RawConfig>("[ui]\nthinking_lines = -2\n").unwrap_err();
         assert!(err.to_string().contains(THINKING_LINES_RANGE), "got: {err}");
+    }
+
+    #[test_case("", "" ; "defaults_to_empty")]
+    #[test_case("transcript_view = \"user.quiet\"", "user.quiet" ; "parses_a_view")]
+    #[test_case("transcript_view = \"none\"", "none" ; "parses_off")]
+    fn transcript_view(ui: &str, expected: &str) {
+        let raw: RawConfig = toml::from_str(&format!("[ui]\n{ui}\n")).unwrap();
+        assert_eq!(raw.into_config(&[]).unwrap().ui.transcript_view, expected);
     }
 
     #[test]

@@ -685,6 +685,25 @@ impl PluginHost {
         )
     }
 
+    /// Loads a source as though it shipped inside the binary, for tests that
+    /// need the `maki.` namespace a bundled plugin gets.
+    #[doc(hidden)]
+    pub fn load_source_with_authority(
+        &self,
+        name: &str,
+        source: &str,
+        authority: DeclAuthority,
+    ) -> Result<(), PluginError> {
+        self.send_load(
+            Arc::from(name),
+            vec![LoadChunk::new(name, source)],
+            LoadContext {
+                authority,
+                ..LoadContext::plain(None, PluginPermissions::trusted())
+            },
+        )
+    }
+
     /// Runs a source with a provider grant, for tests and embedders that load
     /// a plugin registering providers outside the package system.
     pub fn load_source_with_grant(
@@ -1030,6 +1049,21 @@ impl PluginHost {
         self.inner.command_reader.clone()
     }
 
+    pub fn transcript_view_reader(&self) -> crate::api::transcript::TranscriptViewReader {
+        self.inner.transcript_view_reader.clone()
+    }
+
+    /// Runs one transcript layout through this host's request loop.
+    #[doc(hidden)]
+    pub fn layout_for_test(
+        &self,
+        view: String,
+        start: usize,
+        count: usize,
+    ) -> Option<crate::TranscriptLayoutReply> {
+        crate::test_support::layout(self, &view, start, count)
+    }
+
     pub fn keymap_reader(&self) -> KeymapReader {
         self.inner.keymap_reader.clone()
     }
@@ -1218,6 +1252,21 @@ impl EventHandle {
 
     pub fn request_restore(&self, item: RestoreItem, event_tx: maki_agent::EventSender) {
         let _ = self.tx.send(Request::RestoreToolAsync { item, event_tx });
+    }
+
+    /// Asks the Lua thread for one transcript layout. The receiver answers
+    /// with the validated items, the decline, or why the view could not
+    /// produce a layout.
+    pub fn request_transcript_layout(
+        &self,
+        ctx: crate::api::transcript::TranscriptCtx,
+        rows: Arc<Vec<crate::api::transcript::TranscriptRow>>,
+    ) -> oneshot::Receiver<crate::api::transcript::TranscriptLayoutReply> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self
+            .prio_tx
+            .send(Request::LayoutTranscript { ctx, rows, reply });
+        rx
     }
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks
@@ -3180,6 +3229,7 @@ mod bundled_manifests {
     const REQUIRE_CALL: &str = "require(";
     const PROVIDER_REGISTER: &str = "maki.provider.register";
     const TOOL_REGISTER: &str = "maki.api.register_tool";
+    const TRANSCRIPT_VIEW_REGISTER: &str = "maki.api.register_transcript_view";
     const API_KEY_ENV_FIELD: &str = "api_key_env";
     const AGENT_SESSION: &str = "maki.agent.session";
     const SESSION_NOTIFY: &str = "maki.session.notify";
@@ -3463,6 +3513,14 @@ mod bundled_manifests {
                                 .or_insert_with(|| format!("subscribing to {event}"));
                         }
                     }
+                }
+                // A view is allowed without `session_read`, but then its
+                // rows lose every content field, so a bundled view that wants
+                // them is reading what only that grant covers.
+                if calls(source, TRANSCRIPT_VIEW_REGISTER) {
+                    needed
+                        .entry(Permission::SessionRead)
+                        .or_insert_with(|| TRANSCRIPT_VIEW_REGISTER.to_owned());
                 }
                 // A built-in action is guarded by its name, and an edit by
                 // whether it changes the text, which the API metadata cannot
