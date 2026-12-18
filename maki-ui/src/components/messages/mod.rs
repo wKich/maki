@@ -362,8 +362,9 @@ impl MessagesPanel {
 
     pub fn progress_update(&mut self, text: String) {
         self.flush();
-        self.messages
-            .push(DisplayMessage::new(DisplayRole::Assistant, text));
+        let mut message = DisplayMessage::new(DisplayRole::Assistant, text);
+        message.progress_update = true;
+        self.messages.push(message);
     }
 
     pub fn tool_pending(&mut self, id: String, name: &str) {

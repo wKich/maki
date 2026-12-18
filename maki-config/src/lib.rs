@@ -123,7 +123,6 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "code_execution",
-    "compact",
     "compaction",
     "completion",
     "deepseek",
@@ -168,7 +167,6 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
 /// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
 /// register no tool, so their names stay free for MCP servers and are not valid tool names.
 pub const NON_TOOL_BUILTINS: &[&str] = &[
-    "compact",
     "compaction",
     "completion",
     "languages",
@@ -1347,7 +1345,7 @@ pub struct UiConfig {
         default = String::new(),
         ty = "String",
         default_doc = "empty",
-        desc = "Active transcript view by full name, like `maki.compact` or `user.quiet`; empty or `none` shows every row"
+        desc = "Active transcript view by full name, like `user.quiet`; empty or `none` shows every row"
     )]
     pub transcript_view: String,
 
@@ -4593,7 +4591,7 @@ mod tests {
     }
 
     #[test_case("", "" ; "defaults_to_empty")]
-    #[test_case("transcript_view = \"maki.compact\"", "maki.compact" ; "parses_a_view")]
+    #[test_case("transcript_view = \"user.quiet\"", "user.quiet" ; "parses_a_view")]
     #[test_case("transcript_view = \"none\"", "none" ; "parses_off")]
     fn transcript_view(ui: &str, expected: &str) {
         let raw: RawConfig = toml::from_str(&format!("[ui]\n{ui}\n")).unwrap();

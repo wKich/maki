@@ -14124,17 +14124,17 @@ fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
 #[test]
 fn transcript_views_leave_the_session_payload_unchanged() {
     let (_full_tmp, _full_dir, _full_writer, mut full) = tempdir_app();
-    let (_compact_tmp, _compact_dir, _compact_writer, mut compact) =
+    let (_view_tmp, _view_dir, _view_writer, mut viewed) =
         tempdir_app_with_ui_config(UiConfig {
-            transcript_view: "maki.compact".into(),
+            transcript_view: "user.quiet".into(),
             ..UiConfig::default()
         });
-    let (_view_tmp, _view_dir, _view_writer, mut selected) = tempdir_app_with_ui_config(UiConfig {
-        transcript_view: "user.quiet".into(),
+    let (_other_tmp, _other_dir, _other_writer, mut other) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: "acme.compact".into(),
         ..UiConfig::default()
     });
 
-    for app in [&mut full, &mut compact, &mut selected] {
+    for app in [&mut full, &mut viewed, &mut other] {
         app.status = Status::Streaming;
         app.run_id = 1;
         app.update(agent_msg(tool_start("t1", BASH_TOOL_NAME)));
@@ -14152,11 +14152,11 @@ fn transcript_views_leave_the_session_payload_unchanged() {
 
     let expected = serde_json::to_value(full.export().messages.as_ref()).unwrap();
     assert_eq!(
-        serde_json::to_value(compact.export().messages.as_ref()).unwrap(),
+        serde_json::to_value(viewed.export().messages.as_ref()).unwrap(),
         expected
     );
     assert_eq!(
-        serde_json::to_value(selected.export().messages.as_ref()).unwrap(),
+        serde_json::to_value(other.export().messages.as_ref()).unwrap(),
         expected
     );
 
@@ -14165,26 +14165,26 @@ fn transcript_views_leave_the_session_payload_unchanged() {
         images: Vec::new(),
     };
     let full_input = full.build_agent_input(&prompt);
-    let compact_input = compact.build_agent_input(&prompt);
-    assert_eq!(compact_input.message, full_input.message);
-    assert_eq!(compact_input.mode, full_input.mode);
-    assert_eq!(compact_input.preamble, full_input.preamble);
-    assert_eq!(compact_input.workflow, full_input.workflow);
-    assert_eq!(compact_input.thinking, full_input.thinking);
-    assert_eq!(compact_input.fast, full_input.fast);
+    let viewed_input = viewed.build_agent_input(&prompt);
+    assert_eq!(viewed_input.message, full_input.message);
+    assert_eq!(viewed_input.mode, full_input.mode);
+    assert_eq!(viewed_input.preamble, full_input.preamble);
+    assert_eq!(viewed_input.workflow, full_input.workflow);
+    assert_eq!(viewed_input.thinking, full_input.thinking);
+    assert_eq!(viewed_input.fast, full_input.fast);
 }
 
 #[test]
-fn transcript_view_selects_the_bundled_view() {
+fn transcript_view_is_propagated_to_the_first_chat() {
     let (_tmp, _dir, _writer, app) = tempdir_app_with_ui_config(UiConfig {
-        transcript_view: "maki.compact".into(),
+        transcript_view: "user.quiet".into(),
         ..UiConfig::default()
     });
 
-    assert_eq!(app.transcript_view.as_deref(), Some("maki.compact"));
+    assert_eq!(app.transcript_view.as_deref(), Some("user.quiet"));
     assert_eq!(
         app.chats[0].transcript_view().map(AsRef::as_ref),
-        Some("maki.compact")
+        Some("user.quiet")
     );
 }
 

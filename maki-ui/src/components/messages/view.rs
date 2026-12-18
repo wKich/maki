@@ -192,6 +192,7 @@ fn row(index: usize, msg: &DisplayMessage) -> TranscriptRow {
         timestamp: msg.timestamp.clone(),
         task_end: msg.task_end.map(outcome),
         background: msg.background.is_some(),
+        progress_update: msg.progress_update,
         ..TranscriptRow::default()
     };
     match &msg.role {
@@ -412,6 +413,15 @@ mod tests {
         assert!(!row.running);
         assert!(row.failed);
         assert!(row.background);
+    }
+
+    #[test]
+    fn a_progress_update_keeps_its_flag() {
+        let mut msg = DisplayMessage::new(DisplayRole::Assistant, "checking".into());
+        msg.progress_update = true;
+        let row = row(0, &msg);
+        assert_eq!(row.kind, RowKind::Assistant);
+        assert!(row.progress_update);
     }
 
     #[test]

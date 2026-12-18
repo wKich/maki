@@ -357,6 +357,7 @@ fn the_plugin_writes_the_prompts_and_leaves_the_instructions_to_maki(instruction
     assert_eq!(glued(&prompt), None);
     assert!(instructions.is_none_or(|instructions| !prompt.contains(instructions)));
     assert_eq!(served.instructions.as_deref(), instructions);
+    assert_eq!(served.mode, SummaryMode::Fork);
 
     let answer = answer.expect("the summary stands");
     assert_eq!(answer.plugin, None);
@@ -413,6 +414,7 @@ fn prompts_layer_replaces_the_prompts() {
         Some(format!("{PROMPTS_USER}{ADDITIONAL}{INSTRUCTIONS}"))
     );
     assert_eq!(served.instructions.as_deref(), Some(INSTRUCTIONS));
+    assert_eq!(served.mode, SummaryMode::Summary);
     let answer = answer.expect("the example answers");
     assert_eq!(answer.plugin.as_deref(), Some(USER_PLUGIN));
     assert_eq!(answer.result.messages, summary_pair());

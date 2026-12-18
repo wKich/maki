@@ -89,6 +89,7 @@ pub struct TranscriptRow {
     pub timestamp: Option<String>,
     pub task_end: Option<&'static str>,
     pub background: bool,
+    pub progress_update: bool,
 }
 
 /// Where a layout starts and what it draws against.
@@ -308,8 +309,8 @@ fn view_prefix(plugin: &str, authority: DeclAuthority) -> Option<&str> {
 /// `tool`, `notice`, `error`, `done`, `plugin_item`), and when the host has
 /// them `tool`, `status`, `running`, `failed`, `header`, `command`,
 /// `annotation`, `path`, `diff` (`added`/`removed`), `lines`, `instructions`,
-/// `usage`, `timestamp`, `task_end`, and `background`. Rows never carry
-/// message or tool output bodies.
+/// `usage`, `timestamp`, `task_end`, `background`, and `progress_update`. Rows
+/// never carry message or tool output bodies.
 ///
 /// `ctx` carries `start` (the absolute index of `rows[1]`), `width` (body
 /// columns after the gutter), `reason` (`load`, `append`, `update`, `resize`,
@@ -459,6 +460,7 @@ fn row_to_lua(lua: &Lua, row: &TranscriptRow, redacted: bool) -> LuaResult<Table
         t.set("task_end", task_end)?;
     }
     t.set("background", row.background)?;
+    t.set("progress_update", row.progress_update)?;
     Ok(t)
 }
 
@@ -927,16 +929,6 @@ mod tests {
     }
 
     #[test]
-    fn the_bundled_compact_view_is_published() {
-        let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
-        assert!(
-            names(&host).contains(&"maki.compact".to_string()),
-            "{:?}",
-            names(&host)
-        );
-    }
-
-    #[test]
     fn a_view_registers_without_session_read() {
         let host = new_host();
         host.load_source_with_permissions(PACKAGE, &register(VIEW), PluginPermissions::denied())
@@ -1015,6 +1007,7 @@ mod tests {
             diff: Some((1, 2)),
             instructions: vec!["AGENTS.md".into()],
             lines: Some(3),
+            progress_update: true,
             ..TranscriptRow::default()
         };
         let plain = row_to_lua(&lua, &row, true).unwrap();
@@ -1023,6 +1016,7 @@ mod tests {
         assert!(plain.get::<Value>("path").unwrap().is_nil());
         assert!(plain.get::<Value>("diff").unwrap().is_nil());
         assert!(plain.get::<Value>("instructions").unwrap().is_nil());
+        assert!(plain.get::<bool>("progress_update").unwrap());
         assert_eq!(plain.get::<usize>("lines").unwrap(), 3);
         let full = row_to_lua(&lua, &row, false).unwrap();
         assert_eq!(full.get::<String>("command").unwrap(), "ls");

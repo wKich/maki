@@ -860,7 +860,9 @@ pub fn history_to_display(
                             } else {
                                 DisplayRole::Thinking
                             };
-                            display.push(DisplayMessage::new(role, thinking.clone()));
+                            let mut message = DisplayMessage::new(role, thinking.clone());
+                            message.progress_update = *progress_update;
+                            display.push(message);
                         }
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -921,6 +923,7 @@ pub fn history_to_display(
                                 detail: None,
                                 detail_expanded: false,
                                 task_end: None,
+                                progress_update: false,
                             });
                         }
                         _ => {}
@@ -1566,7 +1569,9 @@ mod tests {
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, role);
         assert_eq!(display[0].text, "reasoning");
+        assert_eq!(display[0].progress_update, progress_update);
         assert_eq!(display[1].role, DisplayRole::Assistant);
+        assert!(!display[1].progress_update);
     }
 
     const RESTORE_OUTPUT: &str = "rendered output";

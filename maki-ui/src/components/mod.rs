@@ -464,6 +464,9 @@ pub struct DisplayMessage {
     pub detail_expanded: bool,
     /// On a notice that answers a background task: how the task ended.
     pub task_end: Option<BackgroundOutcome>,
+    /// A progress note from `thinking_display = "updates"`. It renders like
+    /// assistant text and folds into an activity run in compact views.
+    pub progress_update: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,6 +541,7 @@ impl DisplayMessage {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            progress_update: false,
         }
     }
 
@@ -576,6 +580,7 @@ impl DisplayMessage {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            progress_update: false,
         }
     }
 

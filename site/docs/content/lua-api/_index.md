@@ -934,8 +934,8 @@ Each row carries `index` and `kind` (`user`, `assistant`, `thinking`,
 `tool`, `notice`, `error`, `done`, `plugin_item`), and when the host has
 them `tool`, `status`, `running`, `failed`, `header`, `command`,
 `annotation`, `path`, `diff` (`added`/`removed`), `lines`, `instructions`,
-`usage`, `timestamp`, `task_end`, and `background`. Rows never carry
-message or tool output bodies.
+`usage`, `timestamp`, `task_end`, `background`, and `progress_update`. Rows
+never carry message or tool output bodies.
 
 `ctx` carries `start` (the absolute index of `rows[1]`), `width` (body
 columns after the gutter), `reason` (`load`, `append`, `update`, `resize`,
@@ -10291,24 +10291,6 @@ function ToolView.restore(output: string, opts: Opts?): Buf
 -- "markdown"`). {opts.width} is the wrap width and defaults to the body
 -- column of the current terminal. Errors stay plain, as they do live.
 function ToolView.restore_markdown(output: string, is_error: boolean?, opts: Opts): Buf
-```
-
-### `require("maki.transcript")`
-
-```lua
---!strict
--- The bundled compact transcript view: runs of thinking and tool calls fold
--- into one summary, and a background task's result notice closes the run it
--- follows. Kept beside the plugin rather than inside it so a user's view can
--- reuse the counting and label rules.
-function Transcript.is_foldable(row): boolean
-function Transcript.is_task_notice(row): boolean
-function Transcript.category_text(summary): string
-
---- The compact view's `layout`. Groups maximal runs of thinking and tool
---- rows, absorbs task notices into the run they follow, and hands every other
---- row through.
-function Transcript.layout(rows, ctx)
 ```
 
 ### `require("maki.truncate")`
