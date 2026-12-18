@@ -59,7 +59,7 @@ User messages, assistant text, notices other than background task results,
 compaction notices, errors, done messages, `question` tool calls, and moved or
 background `task` rows SHALL remain visible in compact mode and SHALL end the
 current activity run. A notice that reports how a background task ended SHALL
-fold into the activity run that precedes it.
+fold into the activity run that precedes it without ending that run.
 
 #### Scenario: Assistant text splits batches
 - **WHEN** a tool batch, assistant text, and another tool batch occur in one turn
@@ -81,9 +81,9 @@ fold into the activity run that precedes it.
   before any activity
 - **THEN** the notice keeps its own row
 
-#### Scenario: The next activity starts a new run
+#### Scenario: The next activity joins the same run
 - **WHEN** tools run after a background task result notice
-- **THEN** they render in a new summary row, not the one the notice closed
+- **THEN** they render in the same summary row the notice folded into
 
 #### Scenario: Question stays visible
 - **WHEN** the agent calls the `question` tool

@@ -3851,7 +3851,7 @@ mod compact_view_matrix {
     }
 
     #[test]
-    fn a_task_notice_closes_its_run() {
+    fn a_task_notice_does_not_split_its_run() {
         let messages = vec![
             tool(BASH_TOOL_NAME, ToolStatus::Success),
             task_notice(),
@@ -3859,9 +3859,8 @@ mod compact_view_matrix {
             tool("read", ToolStatus::Success),
         ];
         let items = layout(&messages, WIDTH, false, Vec::new());
-        assert_eq!(group_bounds(&items), [(1, 3), (4, 4)]);
-        assert_eq!(summary(&items, 0), "1 command");
-        assert_eq!(summary(&items, 1), "1 read");
+        assert_eq!(group_bounds(&items), [(1, 4)]);
+        assert_eq!(summary(&items, 0), "1 command, 1 read");
     }
 
     #[test]

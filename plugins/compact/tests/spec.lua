@@ -138,19 +138,38 @@ case("question_and_moved_task_stay_visible", function()
   eq(items[4].kind, "message")
 end)
 
-case("task_notice_closes_the_run_it_follows", function()
+case("a_task_notice_does_not_split_the_run", function()
   local items = layout({
     { kind = "tool", tool = "bash", status = "success" },
     { kind = "notice", task_end = "done" },
     { kind = "notice", task_end = "done" },
     { kind = "thinking" },
   })
-  eq(#items, 2)
+  eq(#items, 1)
   eq(items[1].kind, "group")
   eq(items[1].first, 1)
-  eq(items[1].last, 3)
-  eq(items[2].kind, "group")
-  eq(items[2].first, 4)
+  eq(items[1].last, 4)
+  eq(text(group_of(items)), "1 command, 1 thought")
+end)
+
+case("activity_after_a_task_notice_joins_the_run", function()
+  local items = layout({
+    { kind = "tool", tool = "bash", status = "success" },
+    { kind = "notice", task_end = "done" },
+    { kind = "tool", tool = "read", status = "success" },
+  })
+  eq(#items, 1)
+  eq(text(group_of(items)), "1 command, 1 read")
+end)
+
+case("a_live_thought_after_a_task_notice_extends_the_run", function()
+  local items = layout({
+    { kind = "tool", tool = "bash", status = "success" },
+    { kind = "notice", task_end = "done" },
+  }, { live_thinking = true })
+  eq(#items, 1)
+  eq(text(group_of(items)), "1 command, 1 thought")
+  eq(group_of(items).live, true)
 end)
 
 case("a_task_notice_without_a_run_keeps_its_row", function()

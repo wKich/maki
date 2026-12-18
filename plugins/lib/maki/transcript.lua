@@ -312,30 +312,20 @@ local function layout_group(rows, first, last, ctx, live_thought)
 end
 
 --- The compact view's `layout`. Groups maximal runs of thinking and tool
---- rows, absorbs task notices that close a run, and hands every other row
---- through.
+--- rows, absorbs task notices into the run they follow, and hands every other
+--- row through.
 function Transcript.layout(rows, ctx)
   local items = {}
   local count = rows_length(rows)
   local run_start = nil
-  local closed = false
   local runs = {}
   for i = 1, count do
     local row = rows[i]
     if Transcript.is_foldable(row) then
-      if closed and run_start then
-        runs[#runs + 1] = { run_start, i - 1 }
-        run_start = nil
-        closed = false
-      end
       run_start = run_start or i
-      closed = false
-    elseif Transcript.is_task_notice(row) then
-      closed = run_start ~= nil
-    elseif run_start then
+    elseif not Transcript.is_task_notice(row) and run_start then
       runs[#runs + 1] = { run_start, i - 1 }
       run_start = nil
-      closed = false
     end
   end
   if run_start then
@@ -349,8 +339,7 @@ function Transcript.layout(rows, ctx)
     if run and run[1] == i then
       local last = run[2]
       local reaches_end = last == count
-      local last_row = rows[last]
-      local live_thought = reaches_end and ctx.live_thinking and not Transcript.is_task_notice(last_row)
+      local live_thought = reaches_end and ctx.live_thinking
       items[#items + 1] = layout_group(rows, i, last, ctx, live_thought)
       next_run = next_run + 1
       i = last + 1

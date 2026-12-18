@@ -10306,8 +10306,8 @@ function Transcript.is_task_notice(row): boolean
 function Transcript.category_text(summary): string
 
 --- The compact view's `layout`. Groups maximal runs of thinking and tool
---- rows, absorbs task notices that close a run, and hands every other row
---- through.
+--- rows, absorbs task notices into the run they follow, and hands every other
+--- row through.
 function Transcript.layout(rows, ctx)
 ```
 
