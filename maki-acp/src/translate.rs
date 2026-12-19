@@ -882,6 +882,7 @@ mod tests {
             context_window,
             duration_ms: 0,
             ttft_ms: None,
+            generation_ms: None,
         }
     }
 

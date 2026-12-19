@@ -731,6 +731,7 @@ mod tests {
             context_window: 0,
             duration_ms: 0,
             ttft_ms: None,
+            generation_ms: None,
         };
         print_run(
             &mut printer,

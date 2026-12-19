@@ -57,6 +57,10 @@ pub enum HostEvent<'a> {
         /// Absent when nothing was streamed.
         #[serde(skip_serializing_if = "Option::is_none")]
         ttft_ms: Option<u64>,
+        /// Milliseconds from the first generated token to response completion,
+        /// absent when the response streamed no generated event.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        generation_ms: Option<u64>,
         /// Absent when the host does not know the gauge.
         #[serde(skip_serializing_if = "Option::is_none")]
         context_size: Option<u32>,
@@ -232,6 +236,7 @@ impl HostEventKind {
                     "usage",
                     "duration_ms",
                     "ttft_ms",
+                    "generation_ms",
                     "context_size",
                     "context_window",
                     "id",
@@ -345,6 +350,7 @@ pub fn host_event_for<'a>(
             usage: &e.usage,
             duration_ms: e.duration_ms,
             ttft_ms: e.ttft_ms,
+            generation_ms: e.generation_ms,
             context_size: e.context_size,
             context_window: e.context_window,
             id: task_id,
@@ -436,6 +442,7 @@ mod tests {
     const OUTPUT_TOKENS: u64 = 200;
     const RESPONSE_MS: u64 = 2_000;
     const TTFT_MS: u64 = 500;
+    const GENERATION_MS: u64 = 1_500;
 
     fn prompted() -> RunOrigin {
         RunOrigin::Prompt {
@@ -478,6 +485,7 @@ mod tests {
             context_window: 200_000,
             duration_ms: RESPONSE_MS,
             ttft_ms: None,
+            generation_ms: None,
         }))
     }
 
@@ -654,6 +662,7 @@ mod tests {
                 usage: Box::leak(Box::default()),
                 duration_ms: 0,
                 ttft_ms: Some(0),
+                generation_ms: Some(0),
                 context_size: Some(0),
                 context_window: 0,
                 id: Some(SAMPLE_TEXT),
@@ -784,21 +793,24 @@ mod tests {
             context_window: 200_000,
             duration_ms: RESPONSE_MS,
             ttft_ms: Some(TTFT_MS),
+            generation_ms: Some(GENERATION_MS),
         }));
         let (name, data) = fired(&event).expect("TurnComplete fires");
         assert_eq!(name, "TurnComplete");
         assert_eq!(data["usage"]["output_tokens"], OUTPUT_TOKENS);
         assert_eq!(data["duration_ms"], RESPONSE_MS);
         assert_eq!(data["ttft_ms"], TTFT_MS);
+        assert_eq!(data["generation_ms"], GENERATION_MS);
     }
 
     #[test]
-    fn turn_complete_omits_ttft_when_nothing_was_streamed() {
+    fn turn_complete_omits_timing_when_nothing_was_streamed() {
         let data = fired(&turn_complete(no_reply(), None))
             .expect("TurnComplete fires")
             .1;
         assert_eq!(data["duration_ms"], RESPONSE_MS);
         assert!(data.get("ttft_ms").is_none(), "absent, not zero");
+        assert!(data.get("generation_ms").is_none(), "absent, not zero");
     }
 
     #[test]

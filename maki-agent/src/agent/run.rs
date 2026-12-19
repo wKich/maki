@@ -744,7 +744,7 @@ impl<'h> Agent<'h> {
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
-        let (mut response, duration_ms, ttft_ms) = match stream_with_retry(
+        let (mut response, duration_ms, ttft_ms, generation_ms) = match stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
                 model: &self.model,
@@ -771,7 +771,12 @@ impl<'h> Agent<'h> {
                     answered.output_budget,
                     answered.sent_at.into_std(),
                 );
-                (answered.response, answered.duration_ms, answered.ttft_ms)
+                (
+                    answered.response,
+                    answered.duration_ms,
+                    answered.ttft_ms,
+                    answered.generation_ms,
+                )
             }
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();
@@ -830,7 +835,7 @@ impl<'h> Agent<'h> {
         );
 
         // The gauge already took the provider's own count inside the stream.
-        self.emit_turn_complete(&response, duration_ms, ttft_ms)?;
+        self.emit_turn_complete(&response, duration_ms, ttft_ms, generation_ms)?;
 
         if has_tools {
             let history_len_before = self.history.len();
@@ -1117,6 +1122,7 @@ impl<'h> Agent<'h> {
         response: &StreamResponse,
         duration_ms: u64,
         ttft_ms: Option<u64>,
+        generation_ms: Option<u64>,
     ) -> Result<(), AgentError> {
         let cost = self.model.billed_cost(&response.usage, self.opts.fast);
         let subsidised_list_cost = self
@@ -1150,6 +1156,7 @@ impl<'h> Agent<'h> {
                 context_window: self.model.context_window,
                 duration_ms,
                 ttft_ms,
+                generation_ms,
             })))
     }
 
@@ -4268,11 +4275,20 @@ mod tests {
         let timing = events
             .iter()
             .find_map(|e| match &e.event {
-                AgentEvent::TurnComplete(tc) => Some((tc.duration_ms, tc.ttft_ms)),
+                AgentEvent::TurnComplete(tc) => {
+                    Some((tc.duration_ms, tc.ttft_ms, tc.generation_ms))
+                }
                 _ => None,
             })
             .expect("TurnComplete fires");
-        assert_eq!(timing, (PREFILL_MS + GENERATION_MS, Some(PREFILL_MS)));
+        assert_eq!(
+            timing,
+            (
+                PREFILL_MS + GENERATION_MS,
+                Some(PREFILL_MS),
+                Some(GENERATION_MS)
+            )
+        );
     }
 
     /// `TurnComplete`, `Done` and the auto-compaction trigger all report the

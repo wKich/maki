@@ -282,6 +282,7 @@ mod tests {
             context_window: WINDOW,
             duration_ms: 0,
             ttft_ms: None,
+            generation_ms: None,
         })))
     }
 
@@ -420,6 +421,7 @@ mod tests {
                 context_window: SUB_WINDOW,
                 duration_ms: 0,
                 ttft_ms: None,
+                generation_ms: None,
             },
         ))));
 

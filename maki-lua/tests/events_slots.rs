@@ -269,6 +269,7 @@ fn fire_reply(host: &PluginHost, reply: &Message) {
             usage: &TokenUsage::default(),
             duration_ms: 0,
             ttft_ms: None,
+            generation_ms: None,
             context_size: None,
             context_window: 0,
             id: None,

@@ -2074,6 +2074,7 @@ mod tests {
             context_window: CONTEXT_WINDOW,
             duration_ms: 0,
             ttft_ms: None,
+            generation_ms: None,
         })
     }
 

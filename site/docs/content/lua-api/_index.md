@@ -1028,8 +1028,10 @@ left. `"FileIndexReady"` and `"ModeChanged"` have none.
   the fields of `"TurnEnd"`, for this response only. `data.duration_ms` is
   how long the request took, without failed attempts. `data.ttft_ms` is the
   time to the first output, absent when nothing was streamed. Tokens per
-  second is `1000 * output_tokens / (duration_ms - ttft_ms)`. Also
-  `data.context_window`, and `data.context_size` when known.
+  second is `1000 * output_tokens / (duration_ms - ttft_ms)`.
+  `data.generation_ms` is the milliseconds from the first generated token
+  to response completion, absent when the response streamed no generated
+  event. Also `data.context_window`, and `data.context_size` when known.
 
   Subagents fire it too, with their task id in `data.id`, so skip events
   with an `id` to watch only the main chat. You can pass the id as `task`
