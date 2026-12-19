@@ -1024,16 +1024,23 @@ name the session now running or focused. What each event adds:
   the real bill, so a budget plugin charges against whichever one it
   wants.
 - `"TurnComplete"`: `data.message` and `data.context_window`, plus
-  `data.context_size` when the host knows it. Fires after each model
-  response, before its tool calls run. `data.message` is that response,
-  shaped like a [`maki.session.messages`](#maki-session-messages) entry.
-  A subagent's response fires it too, with the subagent's own message
-  and sizes and `data.id`, its task id. Pass that id as `task` to
+  `data.context_size` when the host knows it, `data.usage` (the response's
+  token usage, with `output_tokens` including thinking tokens), and
+  `data.generation_ms`, the milliseconds from the first generated token to
+  response completion, absent when the response streamed no generated
+  event. Fires after each model response, before its tool calls run.
+  `data.message` is that response, shaped like a
+  [`maki.session.messages`](#maki-session-messages) entry. A subagent's
+  response fires it too, with the subagent's own message and sizes and
+  `data.id`, its task id. Pass that id as `task` to
   `maki.session.notify` or `maki.session.request_compact`. Skip events
   with an `id` to watch only the main context. A compaction's summary
   request fires it as well, with the summary as `data.message`. Nothing
   marks it as a summary, and it fires even when the summary comes back
   empty and no `"CompactionDone"` follows. For cost, read `"TurnEnd"`.
+  `data.usage` and `data.generation_ms` are metadata and arrive without
+  `session_read`, which only gates the conversation content in
+  `data.message`.
 - `"AutoCompacting"`: `data.context_size` and `data.context_window` at
   trigger time.
 - `"CompactionDone"`: `data.context_size_before`,

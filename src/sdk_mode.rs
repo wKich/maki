@@ -1994,6 +1994,7 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                generation_ms: None,
             })),
             ending,
         ] {
@@ -2489,6 +2490,7 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                generation_ms: None,
             })),
         ))
         .unwrap();

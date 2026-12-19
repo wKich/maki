@@ -1159,6 +1159,7 @@ mod tests {
             subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
+            generation_ms: None,
         })));
         let image_index = usize::from(!text.is_empty());
         assert_eq!(chat.message_count(), image_index + 1);

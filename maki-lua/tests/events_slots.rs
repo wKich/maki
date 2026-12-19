@@ -264,6 +264,8 @@ fn fire_reply(host: &PluginHost, reply: &Message) {
         None,
         HostEvent::TurnComplete {
             message: reply,
+            usage: Box::leak(Box::default()),
+            generation_ms: None,
             context_size: None,
             context_window: 0,
             id: None,

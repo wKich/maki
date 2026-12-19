@@ -726,7 +726,7 @@ impl<'h> Agent<'h> {
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
-        let response = match stream_with_retry(
+        let (response, generation_ms) = match stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
                 model: &self.model,
@@ -750,7 +750,7 @@ impl<'h> Agent<'h> {
                 accept_sent_images(&self.model, self.history.as_slice());
                 self.history
                     .note_sent(self.opts, answered.output_budget, answered.sent_at);
-                answered.response
+                (answered.response, answered.generation_ms)
             }
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();
@@ -801,7 +801,7 @@ impl<'h> Agent<'h> {
         );
 
         // The gauge already took the provider's own count inside the stream.
-        self.emit_turn_complete(&response)?;
+        self.emit_turn_complete(&response, generation_ms)?;
 
         if has_tools {
             let history_len_before = self.history.len();
@@ -1073,7 +1073,11 @@ impl<'h> Agent<'h> {
         }
     }
 
-    fn emit_turn_complete(&self, response: &StreamResponse) -> Result<(), AgentError> {
+    fn emit_turn_complete(
+        &self,
+        response: &StreamResponse,
+        generation_ms: Option<u64>,
+    ) -> Result<(), AgentError> {
         let cost = self.model.billed_cost(&response.usage, self.opts.fast);
         // The ledger banks the un-subsidised list price for every model, not
         // just subsidised ones, so `Done.list_cost` is a real total on a
@@ -1097,6 +1101,7 @@ impl<'h> Agent<'h> {
                     .subsidised_list_cost(&response.usage, self.opts.fast),
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
+                generation_ms,
             })))
     }
 
@@ -4073,6 +4078,61 @@ mod tests {
         drop(agent);
 
         assert!(history.sent_prefix(&model).unwrap().opts.fast);
+    }
+
+    /// A provider that streams one text delta before answering, so the
+    /// generation timer has a first token to start from.
+    struct StreamingTurn {
+        hold: Duration,
+    }
+
+    impl Provider for StreamingTurn {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            ptx: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                let _ = ptx.send(ProviderEvent::TextDelta {
+                    text: RESPONSE_TEXT.into(),
+                });
+                tokio::time::sleep(self.hold).await;
+                Ok(text_response(StopReason::EndTurn))
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_complete_carries_the_generation_timing() {
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, mut event_rx) = make_agent(
+            StreamingTurn {
+                hold: Duration::from_millis(30),
+            },
+            &mut history,
+        );
+        agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        let events = drain_events(&mut event_rx);
+        let generation_ms = events
+            .iter()
+            .find_map(|e| match &e.event {
+                AgentEvent::TurnComplete(tc) => Some(tc.generation_ms),
+                _ => None,
+            })
+            .expect("TurnComplete fires");
+        let generation_ms = generation_ms.expect("streamed text is timed");
+        assert!(generation_ms >= 20, "{generation_ms}ms");
     }
 
     /// `TurnComplete`, `Done` and the auto-compaction trigger all report the

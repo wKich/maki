@@ -46,15 +46,28 @@ fn canonicalize_tool_names(message: &mut Message) {
 }
 
 /// Returns the text the attempt streamed, or `None` when the server sent
-/// nothing back at all. A call announces itself only where it `runs_tools`:
-/// a fork lists the session's tools only to share its prompt cache.
+/// nothing back at all, and the milliseconds from the first generated event to
+/// the stream closing, or `None` when nothing was generated. A call announces
+/// itself only where it `runs_tools`: a fork lists the session's tools only to
+/// share its prompt cache.
 async fn forward_provider_events(
     mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
     runs_tools: bool,
-) -> Option<String> {
+) -> (Option<String>, Option<u64>) {
     let mut streamed: Option<String> = None;
+    let mut first_generated: Option<Instant> = None;
     while let Some(pe) = prx.recv().await {
+        let generated = match &pe {
+            ProviderEvent::TextDelta { .. }
+            | ProviderEvent::ThinkingDelta { .. }
+            | ProviderEvent::ProgressUpdate { .. } => true,
+            ProviderEvent::ToolUseStart { .. } => runs_tools,
+            ProviderEvent::PromptProgress { .. } => false,
+        };
+        if generated && first_generated.is_none() {
+            first_generated = Some(Instant::now());
+        }
         let reply = streamed.get_or_insert_default();
         let ae = match pe {
             ProviderEvent::TextDelta { text } => {
@@ -82,7 +95,8 @@ async fn forward_provider_events(
             break;
         }
     }
-    streamed
+    let generation_ms = first_generated.map(|at| at.elapsed().as_millis() as u64);
+    (streamed, generation_ms)
 }
 
 /// Cancelling mid-stream carries the text the user still sees on screen,
@@ -213,6 +227,9 @@ pub(crate) struct Answered {
     /// When the answered attempt went out, which is when its prompt cache
     /// entry was last read or written.
     pub sent_at: Instant,
+    /// Milliseconds from the first generated event to the stream closing,
+    /// `None` when the attempt produced no generated event.
+    pub generation_ms: Option<u64>,
 }
 
 /// One request, with everything that describes it. A struct and not a dozen
@@ -297,7 +314,7 @@ pub(crate) async fn stream_with_retry(
             .await
             .unwrap_or(Err(AgentError::Cancelled));
         drop(ptx);
-        let streamed = forwarder.await.expect("provider event forwarder panicked");
+        let (streamed, generation_ms) = forwarder.await.expect("provider event forwarder panicked");
         match result {
             Ok(mut r) => {
                 canonicalize_tool_names(&mut r.message);
@@ -310,6 +327,7 @@ pub(crate) async fn stream_with_retry(
                     output_budget: budget,
                     squeezed: budget < roomy,
                     sent_at: started,
+                    generation_ms,
                 });
             }
             Err(AgentError::Cancelled) => {
@@ -639,12 +657,178 @@ mod tests {
         assert_eq!(names, ["bash", "read", "my_functions.x"]);
     }
 
+    async fn forward(
+        events: Vec<ProviderEvent>,
+        runs_tools: bool,
+        hold_ms: u64,
+    ) -> (Option<String>, Option<u64>) {
+        let (ptx, prx) = unbounded_channel();
+        let (tx, _rx) = unbounded_channel();
+        let sender = EventSender::new(tx, 0);
+        let forwarder =
+            tokio::spawn(async move { forward_provider_events(prx, &sender, runs_tools).await });
+        for event in events {
+            ptx.send(event).unwrap();
+        }
+        sleep(Duration::from_millis(hold_ms)).await;
+        drop(ptx);
+        forwarder.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn generation_times_from_the_first_generated_event() {
+        let cases = [
+            ("text", vec![ProviderEvent::TextDelta { text: "hi".into() }]),
+            (
+                "thinking",
+                vec![ProviderEvent::ThinkingDelta { text: "hmm".into() }],
+            ),
+            (
+                "tool",
+                vec![ProviderEvent::ToolUseStart {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                }],
+            ),
+        ];
+        for (name, events) in cases {
+            let (_, generation_ms) = forward(events, true, 30).await;
+            let generation_ms =
+                generation_ms.unwrap_or_else(|| panic!("{name} produced no generation timing"));
+            assert!(generation_ms >= 20, "{name}: {generation_ms}ms");
+        }
+
+        let prompt_only = forward(
+            vec![ProviderEvent::PromptProgress {
+                processed: 1,
+                total: 2,
+                cache: 0,
+            }],
+            true,
+            30,
+        )
+        .await;
+        assert_eq!(prompt_only.1, None, "prefill is not generated output");
+
+        let fork_tool = forward(
+            vec![ProviderEvent::ToolUseStart {
+                id: "t1".into(),
+                name: "bash".into(),
+            }],
+            false,
+            30,
+        )
+        .await;
+        assert_eq!(fork_tool.1, None, "a fork's tool call generates nothing");
+    }
+
+    #[tokio::test]
+    async fn prompt_progress_does_not_start_the_generation_timer() {
+        let (ptx, prx) = unbounded_channel();
+        let (tx, _rx) = unbounded_channel();
+        let sender = EventSender::new(tx, 0);
+        let forwarder =
+            tokio::spawn(async move { forward_provider_events(prx, &sender, true).await });
+        ptx.send(ProviderEvent::PromptProgress {
+            processed: 0,
+            total: 1,
+            cache: 0,
+        })
+        .unwrap();
+        sleep(Duration::from_millis(200)).await;
+        ptx.send(ProviderEvent::TextDelta { text: "hi".into() })
+            .unwrap();
+        sleep(Duration::from_millis(20)).await;
+        drop(ptx);
+        let (_, generation_ms) = forwarder.await.unwrap();
+        let generation_ms = generation_ms.expect("text started the timer");
+        assert!(
+            generation_ms < 150,
+            "prefill leaked into generation timing: {generation_ms}ms"
+        );
+    }
+
     #[test]
     fn a_reported_api_error_leaves_the_provider_body_behind() {
         let error = AgentError::api(400, SECRET_BODY);
         let reported = error_description(&error);
         assert!(!reported.contains("private"));
         assert_eq!(reported, "API error (400)");
+    }
+
+    #[tokio::test]
+    async fn answered_carries_generation_timing_when_present_and_none_otherwise() {
+        let with_text = StreamingServer {
+            events: vec![ProviderEvent::TextDelta { text: "hi".into() }],
+            hold: Duration::from_millis(30),
+        };
+        let (result, _) = send(
+            &with_text,
+            &strict_model(STRICT_WINDOW),
+            None,
+            RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
+        let generation_ms = result
+            .expect("answered")
+            .generation_ms
+            .expect("streamed text is timed");
+        assert!(generation_ms >= 20, "{generation_ms}ms");
+
+        let without_events = StreamingServer {
+            events: Vec::new(),
+            hold: Duration::ZERO,
+        };
+        let (result, _) = send(
+            &without_events,
+            &strict_model(STRICT_WINDOW),
+            None,
+            RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
+        assert_eq!(result.expect("answered").generation_ms, None);
+    }
+
+    struct StreamingServer {
+        events: Vec<ProviderEvent>,
+        hold: Duration,
+    }
+
+    impl Provider for StreamingServer {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            tx: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> maki_providers::provider::BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                for event in &self.events {
+                    let _ = tx.send(event.clone());
+                }
+                sleep(self.hold).await;
+                Ok(StreamResponse {
+                    message: Message::user("ok".into()),
+                    usage: TokenUsage::default(),
+                    stop_reason: Some(maki_providers::StopReason::EndTurn),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn list_models(
+            &self,
+        ) -> maki_providers::provider::BoxFuture<
+            '_,
+            Result<Vec<maki_providers::ModelInfo>, AgentError>,
+        > {
+            Box::pin(async { unimplemented!() })
+        }
     }
 
     /// The kind of server this module exists for: it enforces

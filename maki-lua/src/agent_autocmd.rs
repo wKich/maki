@@ -52,6 +52,11 @@ pub enum HostEvent<'a> {
         /// base64 for every image. The Lua thread builds the table plugins know.
         #[serde(skip)]
         message: &'a Message,
+        usage: &'a TokenUsage,
+        /// Milliseconds from the first generated token to response completion,
+        /// absent when the response streamed no generated event.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        generation_ms: Option<u64>,
         /// Absent when the host does not know the gauge.
         #[serde(skip_serializing_if = "Option::is_none")]
         context_size: Option<u32>,
@@ -221,7 +226,16 @@ impl HostEventKind {
                 &["tool_id", "tool", "is_error", "bytes", "duration_ms"],
             ),
             Self::AutoCompacting => (&[], &["context_size", "context_window"]),
-            Self::TurnComplete => (&[MESSAGE_KEY], &["context_size", "context_window", "id"]),
+            Self::TurnComplete => (
+                &[MESSAGE_KEY],
+                &[
+                    "usage",
+                    "generation_ms",
+                    "context_size",
+                    "context_window",
+                    "id",
+                ],
+            ),
             Self::CompactionDone => (
                 &["summary"],
                 &[
@@ -327,6 +341,8 @@ pub fn host_event_for<'a>(
         }),
         AgentEvent::TurnComplete(e) => Some(HostEvent::TurnComplete {
             message: &e.message,
+            usage: &e.usage,
+            generation_ms: e.generation_ms,
             context_size: e.context_size,
             context_window: e.context_window,
             id: task_id,
@@ -455,6 +471,7 @@ mod tests {
             subsidised_list_cost: None,
             context_size,
             context_window: 200_000,
+            generation_ms: None,
         }))
     }
 
@@ -628,6 +645,8 @@ mod tests {
             },
             HostEventKind::TurnComplete => HostEvent::TurnComplete {
                 message: &SAMPLE_MESSAGE,
+                usage: Box::leak(Box::default()),
+                generation_ms: Some(0),
                 context_size: Some(0),
                 context_window: 0,
                 id: Some(SAMPLE_TEXT),
@@ -740,6 +759,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn turn_complete_exposes_usage_and_generation_timing() {
+        let event = AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: no_reply(),
+            usage: TokenUsage {
+                output: 200,
+                ..Default::default()
+            },
+            model: "m".into(),
+            provider: Default::default(),
+            cost: None,
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 200_000,
+            generation_ms: Some(2_000),
+        }));
+        let (name, data) = fired(&event).expect("TurnComplete fires");
+        assert_eq!(name, "TurnComplete");
+        assert_eq!(data["usage"]["output_tokens"], 200);
+        assert_eq!(data["generation_ms"], 2_000);
+    }
+
+    #[test]
+    fn turn_complete_omits_missing_generation_timing() {
+        let data = fired(&turn_complete(no_reply(), None))
+            .expect("TurnComplete fires")
+            .1;
+        assert!(
+            data.get("generation_ms").is_none(),
+            "missing timing is absent, not zero"
+        );
+    }
+
+    #[test]
+    fn turn_complete_message_is_its_only_content_field() {
+        let fields = host_event_fields("TurnComplete").expect("TurnComplete is a host event");
+        assert_eq!(fields.content, &[MESSAGE_KEY]);
+        assert!(fields.is_metadata("usage"));
+        assert!(fields.is_metadata("generation_ms"));
     }
 
     #[test]
