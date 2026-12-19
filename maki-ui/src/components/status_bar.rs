@@ -283,13 +283,13 @@ impl StatusBar {
                 if ctx.restricted {
                     rest_spans.push(Span::styled(RESTRICTED_LABEL, theme::current().status_dim));
                 }
+                rest_spans.extend(yolo_span);
                 for (text, style) in &ctx.plugin_segments {
                     rest_spans.push(Span::styled(
                         format!(" [{text}]"),
                         theme::style_by_name(style),
                     ));
                 }
-                rest_spans.extend(yolo_span);
 
                 let context_text = format!(
                     "  {}/{} ({}%)",
@@ -566,6 +566,17 @@ mod tests {
 
         let text = draw(&ctx);
         assert!(text.contains("[2 running]"), "{text}");
+    }
+
+    #[test]
+    fn plugin_segments_render_after_yolo() {
+        let mut ctx = context(&Status::Idle, None, false, true);
+        ctx.plugin_segments = vec![("2 running".into(), "error".into())];
+
+        let text = draw(&ctx);
+        let yolo = text.find(YOLO_LABEL.trim()).expect("yolo label missing");
+        let segment = text.find("[2 running]").expect("plugin segment missing");
+        assert!(yolo < segment, "{text}");
     }
 
     /// The sigma is the whole session's bill, and only the session can hand it
