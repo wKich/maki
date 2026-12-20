@@ -1294,8 +1294,7 @@ pub struct TurnCompleteEvent {
     /// against the ceiling without resolving the model.
     pub context_window: u32,
     /// Milliseconds from the first generated token to response completion.
-    /// `None` when the response streamed no generated event, for example a
-    /// compaction summary or a provider that sent no deltas.
+    /// `None` when the response streamed no generated event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_ms: Option<u64>,
 }

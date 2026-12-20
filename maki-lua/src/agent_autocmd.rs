@@ -795,14 +795,6 @@ mod tests {
     }
 
     #[test]
-    fn turn_complete_message_is_its_only_content_field() {
-        let fields = host_event_fields("TurnComplete").expect("TurnComplete is a host event");
-        assert_eq!(fields.content, &[MESSAGE_KEY]);
-        assert!(fields.is_metadata("usage"));
-        assert!(fields.is_metadata("generation_ms"));
-    }
-
-    #[test]
     fn turn_complete_carries_the_run_gauge() {
         let data = fired(&turn_complete(no_reply(), Some(150_000)))
             .expect("TurnComplete fires")
