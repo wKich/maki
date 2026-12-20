@@ -437,10 +437,8 @@ result.
 This slot writes the compaction: the messages that replace the older turns.
 The built-in `compaction` plugin is a layer here. It sets the system prompt,
 the summary prompt, and a resume message that asks the model to restore its
-todo list. When no outer layer sets `system`, `prompt`, or `input`, it also
-asks for [fork mode](#fork-mode), which falls back to a regular summary when
-the prompt cache is cold. Turn it off with `plugins.compaction = { enabled = false }`
-and maki uses a short built-in prompt instead. Compaction stays on either way.
+todo list. Turn it off with `plugins.compaction = { enabled = false }` and
+maki uses a short built-in prompt instead. Compaction stays on either way.
 
 This layer adds a request to every summary:
 
