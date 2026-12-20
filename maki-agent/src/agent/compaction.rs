@@ -1322,6 +1322,7 @@ fn finish_compact(
         squeezed,
         duration_ms,
         ttft_ms,
+        generation_ms,
         ..
     } = answered;
     if response.stop_reason == Some(StopReason::Refusal) {
@@ -1372,7 +1373,7 @@ fn finish_compact(
         context_window: hooks.model.context_window,
         duration_ms,
         ttft_ms,
-        generation_ms: None,
+        generation_ms,
     })));
     // Swapping the history for a summary the model never finished would
     // throw the session away for nothing.
