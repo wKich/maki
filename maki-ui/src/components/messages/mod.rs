@@ -11,7 +11,7 @@ pub use self::scroll::ScrollPos;
 use self::render::RenderCursor;
 use self::scroll::Layout;
 use self::segment::{Segment, SegmentCache, body_width};
-use self::view::{PendingView, ViewState};
+use self::view::{PendingView, PreparedRows, ViewState};
 
 use super::tool_display::{
     MOVABLE_HINT, RenderCtx, RoleStyle, ToolLines, append_annotation, append_right_info,
@@ -110,6 +110,7 @@ pub struct MessagesPanel {
     /// The active transcript view, by full name. `None` renders every row.
     view: Option<Arc<str>>,
     view_state: ViewState,
+    row_cache: PreparedRows,
     /// Set when a view could not lay out, for the app to flash once.
     view_problem: Option<String>,
     expanded_folds: HashSet<usize>,
@@ -188,6 +189,7 @@ impl MessagesPanel {
                 force_full: true,
                 ..ViewState::default()
             },
+            row_cache: PreparedRows::default(),
             view_problem: None,
             expanded_folds: HashSet::new(),
             hl_worker: RenderWorker::new(),
@@ -223,18 +225,33 @@ impl MessagesPanel {
 
     /// Selects the transcript view by full name, or `None` for every row.
     /// A change drops the laid-out items and asks for a fresh full layout.
-    pub(crate) fn set_view(&mut self, view: Option<Arc<str>>) {
-        if self.view == view {
+    pub(crate) fn set_view(&mut self, view: Option<Arc<str>>, redacted: bool) {
+        if self.view == view && self.row_cache.redacted() == redacted {
             return;
         }
         self.view = view;
         self.view_state.reason = VIEW_SELECT;
         self.cache.clear();
         self.clear_folds();
+        self.row_cache.clear();
+        self.row_cache.set_redacted(redacted);
     }
 
     pub(crate) fn active_view(&self) -> Option<&Arc<str>> {
         self.view.as_ref()
+    }
+
+    /// Re-reads the active view's published metadata after a generation change.
+    /// A missing view, a changed redaction, or a view that failed and was
+    /// disabled all reset the layout so the next request starts clean.
+    pub(crate) fn sync_view(&mut self, redacted: bool, registered: bool) {
+        if self.view.is_none() {
+            return;
+        }
+        if !registered || self.row_cache.redacted() != redacted || self.view_state.disabled {
+            self.reset_view_layout();
+            self.row_cache.set_redacted(redacted);
+        }
     }
 
     /// Drops the laid-out items and asks again. Used when the published view
@@ -244,11 +261,17 @@ impl MessagesPanel {
         self.view_state.disabled = false;
         self.cache.clear();
         self.view_state.clear();
+        self.row_cache.clear();
     }
 
     /// The last layout failure, for the app to flash once.
     pub(crate) fn take_view_problem(&mut self) -> Option<String> {
         self.view_problem.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_redacted(&self) -> bool {
+        self.row_cache.redacted()
     }
 
     pub(crate) fn set_chat(&mut self, session_id: MakiId, task_id: Option<Arc<str>>) {
@@ -311,7 +334,9 @@ impl MessagesPanel {
     /// correct it later.
     pub fn push(&mut self, msg: DisplayMessage) -> usize {
         self.messages.push(msg);
-        self.messages.len() - 1
+        let index = self.messages.len() - 1;
+        self.row_cache.invalidate(index);
+        index
     }
 
     /// Drops the whole segment cache, so keep it for one-off corrections and
@@ -323,12 +348,14 @@ impl MessagesPanel {
             return;
         };
         *slot = msg;
+        self.row_cache.invalidate(index);
         self.cache.clear();
         self.clear_folds();
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages = msgs;
+        self.row_cache.clear();
         self.cache.clear();
         self.clear_folds();
         self.expanded_tools.clear();
@@ -567,6 +594,7 @@ impl MessagesPanel {
     /// text. A message the transcript has not drawn yet needs no redraw: the
     /// next draw builds it from the message.
     fn reflow_msg_segment(&mut self, msg_index: usize) {
+        self.refresh_view_row(msg_index);
         if let Some(seg_idx) = self.cache.find_by_msg_index(msg_index) {
             self.reflow_text_segment(seg_idx, self.viewport_width);
         }
@@ -810,6 +838,16 @@ impl MessagesPanel {
     #[cfg(test)]
     pub fn message_count(&self) -> usize {
         self.messages.len()
+    }
+
+    #[doc(hidden)]
+    pub fn prepared_rows(&mut self, start: usize) -> Vec<maki_lua::TranscriptRow> {
+        self.row_cache.rows(&self.messages, start)
+    }
+
+    #[doc(hidden)]
+    pub fn view_pending(&self) -> bool {
+        self.view_state.pending.is_some()
     }
 
     #[cfg(test)]
@@ -1152,10 +1190,10 @@ impl MessagesPanel {
     /// running tool had to claim it was animating: it was the only way to keep
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
-        let mut dirty = self.drain_highlights()
-            | self.poll_live_bufs()
-            | self.refresh_images()
-            | self.poll_view_layout();
+        let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
+        if self.view.is_some() || self.view_state.pending.is_some() {
+            dirty |= self.poll_view_layout();
+        }
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1868,10 +1906,19 @@ impl MessagesPanel {
         else {
             return;
         };
-        if self.view.is_some() {
-            self.view_state.mark_dirty(msg_index);
-        }
+        self.refresh_view_row(msg_index);
         self.rebuild_tool_row(msg_index);
+    }
+
+    fn refresh_view_row(&mut self, index: usize) -> bool {
+        if self.view.is_none() {
+            return false;
+        }
+        let changed = self.row_cache.refresh(&self.messages, index);
+        if changed {
+            self.view_state.mark_dirty(index);
+        }
+        changed
     }
 
     fn rebuild_tool_row(&mut self, msg_index: usize) {
@@ -2014,7 +2061,7 @@ impl MessagesPanel {
         if start >= self.messages.len() {
             return;
         }
-        let rows = view::rows(&self.messages, start);
+        let rows = self.row_cache.rows(&self.messages, start);
         let end = start + rows.len();
         let expanded = self
             .view_state

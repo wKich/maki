@@ -414,20 +414,25 @@ impl Chat {
         self.messages_panel.scroll_to_segment(segment_index);
     }
 
-    pub(crate) fn set_transcript_view(&mut self, view: Option<Arc<str>>) {
-        self.messages_panel.set_view(view);
+    pub(crate) fn set_transcript_view(&mut self, view: Option<Arc<str>>, redacted: bool) {
+        self.messages_panel.set_view(view, redacted);
     }
 
     pub(crate) fn transcript_view(&self) -> Option<&Arc<str>> {
         self.messages_panel.active_view()
     }
 
+    pub(crate) fn sync_transcript_view(&mut self, redacted: bool, registered: bool) {
+        self.messages_panel.sync_view(redacted, registered);
+    }
+
     pub(crate) fn take_transcript_problem(&mut self) -> Option<String> {
         self.messages_panel.take_view_problem()
     }
 
-    pub(crate) fn reset_transcript_view_layout(&mut self) {
-        self.messages_panel.reset_view_layout();
+    #[cfg(test)]
+    pub(crate) fn transcript_view_redacted(&self) -> bool {
+        self.messages_panel.view_redacted()
     }
 
     pub fn restore_scroll(&mut self, scroll: ScrollPos, auto_scroll: bool) {

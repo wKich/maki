@@ -247,6 +247,26 @@ fn build_app_with_session(
     permissions: Arc<PermissionManager>,
     ui_config: UiConfig,
 ) -> App {
+    build_app_with_reader(
+        dir,
+        writer,
+        lua_commands,
+        tab,
+        permissions,
+        ui_config,
+        maki_lua::TranscriptViewReader::empty(),
+    )
+}
+
+fn build_app_with_reader(
+    dir: StateDir,
+    writer: Arc<StorageWriter>,
+    lua_commands: LuaCommandReader,
+    tab: OpenSession,
+    permissions: Arc<PermissionManager>,
+    ui_config: UiConfig,
+    transcript_view_reader: maki_lua::TranscriptViewReader,
+) -> App {
     // Mirrors the event loop, where the session's own spec decides and the
     // startup model catches one that will not resolve.
     let model = Model::from_spec(&tab.session.model).unwrap_or_else(|_| test_model());
@@ -268,7 +288,7 @@ fn build_app_with_session(
         permissions,
         Arc::from([]),
         maki_lua::EventHandle::disconnected_for_test(),
-        maki_lua::TranscriptViewReader::empty(),
+        transcript_view_reader,
     )
 }
 
@@ -359,6 +379,26 @@ fn tempdir_app_with_ui_config(ui_config: UiConfig) -> (TempDir, StateDir, Arc<St
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let writer = Arc::new(test_writer(dir.clone()));
     let app = build_app_with_ui_config(dir.clone(), Arc::clone(&writer), ui_config);
+    (tmp, dir, writer, app)
+}
+
+fn tempdir_app_with_reader(
+    ui_config: UiConfig,
+    transcript_view_reader: maki_lua::TranscriptViewReader,
+) -> (TempDir, StateDir, Arc<StorageWriter>, App) {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let writer = Arc::new(test_writer(dir.clone()));
+    let tab = OpenSession::fresh(TEST_MODEL_SPEC, TEST_CWD, &dir);
+    let app = build_app_with_reader(
+        dir.clone(),
+        Arc::clone(&writer),
+        LuaCommandReader::empty(),
+        tab,
+        test_permissions(false),
+        ui_config,
+        transcript_view_reader,
+    );
     (tmp, dir, writer, app)
 }
 
@@ -14224,3 +14264,47 @@ fn every_chat_follows_the_configured_view() {
         );
     }
 }
+
+const TRANSCRIPT_VIEW_PLUGIN: &str = "viewtest";
+const TRANSCRIPT_VIEW_NAME: &str = "viewtest.echo";
+const TRANSCRIPT_VIEW_SOURCE: &str = r#"
+maki.api.register_transcript_view({
+  name = "echo",
+  layout = function() return nil end,
+})
+"#;
+
+#[test]
+fn a_redacted_view_seeds_its_redacted_flag() {
+    let host = new_host();
+    host.load_source_with_permissions(
+        TRANSCRIPT_VIEW_PLUGIN,
+        TRANSCRIPT_VIEW_SOURCE,
+        PluginPermissions::denied(),
+    )
+    .unwrap();
+    let (_tmp, _dir, _writer, app) = tempdir_app_with_reader(
+        UiConfig {
+            transcript_view: TRANSCRIPT_VIEW_NAME.into(),
+            ..UiConfig::default()
+        },
+        host.transcript_view_reader(),
+    );
+
+    assert!(app.chats[0].transcript_view_redacted());
+}
+
+#[test]
+fn sync_transcript_views_does_not_poll_without_a_view() {
+    let host = new_host();
+    let (_tmp, _dir, _writer, mut app) =
+        tempdir_app_with_reader(UiConfig::default(), host.transcript_view_reader());
+    let generation = app.transcript_views_generation;
+    host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_SOURCE)
+        .unwrap();
+
+    app.sync_transcript_views();
+
+    assert_eq!(app.transcript_views_generation, generation);
+}
+
