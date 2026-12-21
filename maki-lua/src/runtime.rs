@@ -21,6 +21,7 @@ use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
+use maki_agent::types::{DefaultColor, InlineStyle};
 use maki_agent::tools::hook::Verdict;
 use maki_agent::tools::schema::{ParamSchema, validate};
 use maki_agent::tools::{
@@ -29,9 +30,10 @@ use maki_agent::tools::{
 };
 use maki_agent::{
     AgentSeed, BashAnalysis, BufferSnapshot, CallScope, Cutter, PromptCause, PromptDisplay,
-    PromptHighlight, PromptPreview, PromptScopeRule, PromptToolFacts, SessionEndReason,
-    SessionMailbox, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker,
-    receipt_tag,
+    PromptHighlight, PromptPreview, PromptProjection, PromptScopeRule, PromptToolFacts,
+    SessionEndReason,
+    SessionMailbox, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, TaskHome,
+    UiWaker, receipt_tag,
 };
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
 use mlua::{Function, Lua, MaybeSend, MultiValue, RegistryKey, Table, Value as LuaValue, ffi};
@@ -563,6 +565,13 @@ pub enum Request {
         tool: Arc<str>,
         input: Value,
         reply: oneshot::Sender<Option<PermissionScopes>>,
+    },
+    ComputeProjection {
+        plugin: Arc<str>,
+        tool: Arc<str>,
+        input: Value,
+        ctx: Box<LuaCtx>,
+        reply: oneshot::Sender<Option<PromptProjection>>,
     },
     /// A host-owned slot chain (`tool.<name>.input`, `tool.<name>.output`,
     /// `agent.*`). Only sent when the slot has layers, so the idle case never
@@ -3929,6 +3938,7 @@ struct ToolKeys {
     start: Option<RegistryKey>,
     permission_scopes: Option<RegistryKey>,
     describe: Option<RegistryKey>,
+    permission_display: Option<RegistryKey>,
 }
 
 impl ToolKeys {
@@ -3941,6 +3951,7 @@ impl ToolKeys {
             start,
             permission_scopes,
             describe,
+            permission_display,
         } = self;
         let keys = [
             ("handler", Some(handler)),
@@ -3949,6 +3960,7 @@ impl ToolKeys {
             ("start", start),
             ("permission_scopes", permission_scopes),
             ("describe", describe),
+            ("permission_display", permission_display),
         ];
         for (slot, key) in keys {
             if let Some(key) = key
@@ -4572,6 +4584,7 @@ impl LuaRuntime {
                     has_start_fn: t.start_key.is_some(),
                     permission: t.permission.as_ref().map(DeclaredReach::kind),
                     has_describe_fn: t.describe_key.is_some(),
+                    has_projection_fn: t.projection_key.is_some(),
                 });
                 (
                     tool,
@@ -4613,6 +4626,7 @@ impl LuaRuntime {
                             .permission
                             .and_then(|p| p.into_scopes()?.callback_key()),
                         describe: t.describe_key,
+                        permission_display: t.projection_key,
                     },
                 )
             })
@@ -4933,6 +4947,108 @@ impl LuaRuntime {
 
 /// Resolves a plugin callback and converts its json input, warning on
 /// failure. `None` when the tool has no such callback registered.
+const PROJECTION_CALL_DEADLINE: Duration = Duration::from_millis(2500);
+
+async fn compute_projection(
+    lua: &Lua,
+    plugins: &PluginMap,
+    gate: &Rc<InflightGate>,
+    plugin: &str,
+    tool: &str,
+    input: Value,
+    ctx: LuaCtx,
+) -> Option<PromptProjection> {
+    let func = {
+        let plugins_ref = plugins.borrow();
+        let key = plugins_ref.get(plugin)?.tools.get(tool)?.permission_display.as_ref()?;
+        match lua.registry_value::<Function>(key) {
+            Ok(func) => func,
+            Err(e) => {
+                tracing::warn!(plugin, tool, error = %e, "permission_display registry lookup failed");
+                return None;
+            }
+        }
+    };
+    let input_lua = match json_to_lua(lua, &input) {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::warn!(plugin, tool, error = %e, "permission_display input conversion failed");
+            return None;
+        }
+    };
+    let cancel = ctx.cancel.clone();
+    let ctx_ud = lua.create_userdata(ctx).ok()?;
+    let deadline = Instant::now() + PROJECTION_CALL_DEADLINE;
+    let call = func.call_async::<LuaValue>((input_lua, ctx_ud));
+    let result = run_awaited(lua, gate, cancel, deadline, call).await;
+    match result {
+        Ok(Ok(value)) => projection_from_lua(value),
+        Ok(Err(e)) => {
+            tracing::warn!(plugin, tool, error = %strip_traceback(&e), "permission_display callback failed");
+            None
+        }
+        Err(why) => {
+            tracing::warn!(plugin, tool, why, "permission_display callback abandoned");
+            None
+        }
+    }
+}
+
+fn projection_string(table: &Table, key: &str) -> Option<Option<String>> {
+    match table.get::<LuaValue>(key).ok()? {
+        LuaValue::Nil => Some(None),
+        LuaValue::String(text) => Some(Some(text.to_str().ok()?.to_owned())),
+        _ => None,
+    }
+}
+
+fn projection_bool(table: &Table, key: &str) -> Option<Option<bool>> {
+    match table.get::<LuaValue>(key).ok()? {
+        LuaValue::Nil => Some(None),
+        LuaValue::Boolean(value) => Some(Some(value)),
+        _ => None,
+    }
+}
+
+fn projection_from_lua(value: LuaValue) -> Option<PromptProjection> {
+    let LuaValue::Table(table) = value else {
+        return None;
+    };
+    let effective_command = projection_string(&table, "effective_command")?;
+    let workdir = projection_string(&table, "workdir")?;
+    let description = projection_string(&table, "description")?;
+    let rewritten = projection_bool(&table, "rewritten")?.unwrap_or(false);
+    let mut metadata = std::collections::BTreeMap::new();
+    match table.get::<LuaValue>("metadata").ok()? {
+        LuaValue::Nil => {}
+        LuaValue::Table(entries) => {
+            for entry in entries.pairs::<LuaValue, LuaValue>() {
+                let (key, value) = entry.ok()?;
+                let (LuaValue::String(key), LuaValue::String(value)) = (key, value) else {
+                    return None;
+                };
+                metadata.insert(key.to_str().ok()?.to_owned(), value.to_str().ok()?.to_owned());
+            }
+        }
+        _ => return None,
+    }
+    let timeout = match table.get::<LuaValue>("timeout").ok()? {
+        LuaValue::Nil => None,
+        LuaValue::Integer(value) if value >= 0 => Some(value as u64),
+        _ => return None,
+    };
+    let background = projection_bool(&table, "background")?;
+    maki_agent::permission_prompt::validate_projection(PromptProjection {
+        effective_command,
+        workdir,
+        description,
+        timeout,
+        background,
+        rewritten,
+        metadata,
+    })
+}
+
 fn plugin_fn(
     lua: &Lua,
     plugins: &PluginMap,
@@ -5801,7 +5917,47 @@ fn bash_to_lua(lua: &Lua, bash: &BashAnalysis) -> mlua::Result<Table> {
     Ok(t)
 }
 
-fn display_to_lua(lua: &Lua, display: &PromptDisplay) -> mlua::Result<Table> {
+fn highlight_command_lines(command: &str, tool: &str) -> Vec<SnapshotLine> {
+    let lines: Vec<&str> = command.split('\n').collect();
+    if tool != "bash" {
+        return lines
+            .into_iter()
+            .map(|line| SnapshotLine::plain(line.to_owned()))
+            .collect();
+    }
+    let blocks = maki_highlight::highlight_block("bash", command);
+    blocks
+        .iter()
+        .map(|segments| {
+            if segments.is_empty() {
+                return SnapshotLine::plain(String::new());
+            }
+            SnapshotLine {
+                spans: segments
+                    .iter()
+                    .map(|segment| SnapshotSpan {
+                        text: segment.text.clone(),
+                        style: SpanStyle::Inline(InlineStyle {
+                            fg: Some(match segment.fg {
+                                maki_highlight::SegmentColor::Rgb(rgb) => SpanColor::Rgb(rgb),
+                                maki_highlight::SegmentColor::Ansi(index) => SpanColor::Ansi(index),
+                                maki_highlight::SegmentColor::Default => {
+                                    SpanColor::Default(DefaultColor::Default)
+                                }
+                            }),
+                            bold: segment.bold,
+                            italic: segment.italic,
+                            underline: segment.underline,
+                            ..Default::default()
+                        }),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn display_to_lua(lua: &Lua, display: &PromptDisplay, tool: &str) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     if let Some(description) = &display.description {
         t.set("description", description.as_str())?;
@@ -5809,14 +5965,13 @@ fn display_to_lua(lua: &Lua, display: &PromptDisplay) -> mlua::Result<Table> {
     if let Some(workdir) = &display.workdir {
         t.set("workdir", workdir.as_str())?;
     }
-    if let Some(timeout) = display.timeout {
-        t.set("timeout", timeout)?;
-    }
-    if let Some(background) = display.background {
-        t.set("background", background)?;
-    }
     if let Some(command) = &display.effective_command {
-        t.set("effective_command", command.as_str())?;
+        let command_table = lua.create_table()?;
+        command_table.set("text", command.as_str())?;
+        let lines = highlight_command_lines(command, tool);
+        command_table.set("spans", snapshot_lines_to_lua(lua, &lines)?)?;
+        command_table.set("display_only", true)?;
+        t.set("effective_command", command_table)?;
     }
     t.set("rewritten", display.rewritten)?;
     if !display.metadata.is_empty() {
@@ -5897,7 +6052,7 @@ fn permission_view_request_table(
             t.set("bash", bash_to_lua(lua, bash)?)?;
         }
         if let Some(display) = &req.display {
-            t.set("display", display_to_lua(lua, display)?)?;
+            t.set("display", display_to_lua(lua, display, &req.tool)?)?;
         }
         if let Some(preview) = &req.preview {
             t.set("preview", preview_to_lua(lua, preview)?)?;
@@ -6884,6 +7039,24 @@ pub fn spawn(
                         } => {
                             let res = rt.compute_permission_scopes(&plugin, &tool, input).await;
                             let _ = reply.send(res);
+                        }
+                        Request::ComputeProjection {
+                            plugin,
+                            tool,
+                            input,
+                            ctx,
+                            reply,
+                        } => {
+                            let lua = rt.lua.clone();
+                            let plugins = Rc::clone(&rt.plugins);
+                            let gate = Rc::clone(&gate);
+                            spawn_local(async move {
+                                let res = compute_projection(
+                                    &lua, &plugins, &gate, &plugin, &tool, input, *ctx,
+                                )
+                                .await;
+                                let _ = reply.send(res);
+                            });
                         }
                         Request::RunHook { run, reply } => {
                             // Spawned rather than awaited: a layer may park,
@@ -8815,6 +8988,7 @@ mod tests {
             start: Some(key()),
             permission_scopes: Some(key()),
             describe: Some(key()),
+            permission_display: Some(key()),
         };
 
         keys.release(&lua, "plugin");
@@ -9932,6 +10106,53 @@ mod tests {
             assert!(flag("expanded"));
             assert!(!flag("req_has_layers"), "no tautological flag on req");
             assert!(!flag("ctx_has_layers"), "no tautological flag on ctx");
+        }
+
+        #[tokio::test]
+        async fn display_projection_is_structured_and_keeps_authorized_input() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                seen = {
+                    text = req.display.effective_command.text,
+                    display_only = req.display.effective_command.display_only,
+                    span_text = req.display.effective_command.spans[1][1][1],
+                    span_style = req.display.effective_command.spans[1][1][2] ~= nil,
+                    workdir = req.display.workdir,
+                    description = req.display.description,
+                    rewritten = req.display.rewritten,
+                    metadata = req.display.metadata.source,
+                    input_command = req.input.command,
+                    scopes = req.scopes[1],
+                }
+                return prev(req, ctx)
+                "#,
+            );
+            let mut req = view_request();
+            req.tool = "bash".into();
+            req.input = serde_json::json!({"command": "echo hi"});
+            req.display = Some(PromptDisplay {
+                effective_command: Some("printf hi".into()),
+                workdir: Some("/tmp".into()),
+                description: Some(VIEW_DESCRIPTION.into()),
+                rewritten: true,
+                metadata: [("source".into(), "rtk".into())].into_iter().collect(),
+                ..Default::default()
+            });
+            let _ = harness.run(req).await.expect("default body");
+            let text = |name: &str| harness.eval_string(&format!("seen.{name}"));
+            assert_eq!(text("text"), "printf hi");
+            assert_eq!(text("workdir"), "/tmp");
+            assert_eq!(text("description"), VIEW_DESCRIPTION);
+            assert_eq!(text("metadata"), "rtk");
+            assert_eq!(text("input_command"), VIEW_COMMAND);
+            assert_eq!(text("scopes"), VIEW_COMMAND);
+            assert!(harness.eval_bool("seen.display_only"));
+            assert!(harness.eval_bool("seen.rewritten"));
+            assert!(harness.eval_bool("seen.span_style"));
+            assert!(!text("span_text").is_empty());
         }
 
         #[tokio::test]

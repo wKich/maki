@@ -19,7 +19,7 @@ use crate::mcp::transport::ToolReply;
 use crate::mcp::{
     McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
 };
-use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
+use crate::permissions::{LayerAnswer, PermissionCheck, ProjectionSource, PromptLayers};
 use crate::tools::hook::{
     Authority, ChainCut, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, Verdict, bounded,
 };
@@ -70,6 +70,7 @@ const ERROR_OTHER: &str = "error";
 /// A telemetry counter is not worth an unbounded diff; past this,
 /// `similar` returns a coarser but still valid one.
 const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
+pub const PROMPT_PROJECTION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The longest window a chain gets. An input chain ends sooner when its call
 /// does. Generous, because a layer may shell out before it decides, but a
@@ -1201,16 +1202,62 @@ async fn enforce_permission(
     }
     match (inv.permission_scopes().await, ask) {
         (Some(scopes), ask) => {
-            gate(ctx, &ToolKey::native(name), &scopes, id, input, ask, hook).await
+            gate(
+                ctx,
+                &ToolKey::native(name),
+                &scopes,
+                id,
+                input,
+                ask,
+                hook,
+                Some(inv),
+            )
+            .await
         }
         (None, Some(_)) => gate_on_input(ctx, &ToolKey::native(name), id, input, ask, hook).await,
         (None, None) => Ok(()),
     }
 }
 
+struct InvocationProjection<'a> {
+    inv: &'a dyn ToolInvocation,
+    ctx: &'a ToolContext,
+    cancel: CancelToken,
+}
+
+impl ProjectionSource for InvocationProjection<'_> {
+    fn projection(&self) -> crate::permissions::ProjectionFuture<'_> {
+        let inv = self.inv;
+        let ctx = self.ctx;
+        let cancel = self.cancel.clone();
+        Box::pin(async move {
+            let budget = ctx
+                .deadline
+                .at()
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .map_or(PROMPT_PROJECTION_TIMEOUT, |remaining| {
+                    remaining.min(PROMPT_PROJECTION_TIMEOUT)
+                });
+            let future = inv.prompt_projection(ctx);
+            match cancel.race(tokio::time::timeout(budget, future)).await {
+                Ok(Ok(projection)) => projection,
+                Ok(Err(_)) => {
+                    warn!("permission prompt projection timed out; showing the authorized input");
+                    None
+                }
+                Err(_) => {
+                    debug!("permission prompt projection cancelled");
+                    None
+                }
+            }
+        })
+    }
+}
+
 /// Every permission check passes through here, so this is where the clock
 /// stops while the user decides. Someone who answers a minute later should
 /// not find the call already timed out before it even started.
+#[allow(clippy::too_many_arguments)]
 async fn gate(
     ctx: &ToolContext,
     tool: &ToolKey,
@@ -1219,6 +1266,7 @@ async fn gate(
     input: &Value,
     ask: Option<&str>,
     hook: Option<&Hook<'_>>,
+    inv: Option<&dyn ToolInvocation>,
 ) -> Result<(), String> {
     let layers = hook.map(|hook| PromptAsk {
         hook,
@@ -1232,7 +1280,12 @@ async fn gate(
     let moved = ctx.call.is_some() && unmoved.is_none();
     let user_response_rx = ctx.user_response_rx.as_deref().filter(|_| !moved);
     let (withdraw, ask_cancel) = ctx.cancel.child();
-    let decision = ctx.permissions.enforce(
+    let projection = inv.map(|inv| InvocationProjection {
+        inv,
+        ctx,
+        cancel: ask_cancel.clone(),
+    });
+    let decision = ctx.permissions.enforce_with_projection(
         tool,
         scopes,
         input,
@@ -1244,6 +1297,9 @@ async fn gate(
         ctx.mode.plan_path(),
         ask,
         layers.as_ref().map(|layers| layers as &dyn PromptLayers),
+        projection
+            .as_ref()
+            .map(|projection| projection as &dyn ProjectionSource),
     );
     let withdrawn = async move {
         if let Some(call) = unmoved {
@@ -1303,6 +1359,7 @@ async fn gate_on_input(
         input,
         ask,
         hook,
+        None,
     )
     .await
 }

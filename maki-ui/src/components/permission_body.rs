@@ -312,8 +312,8 @@ impl Builder<'_> {
         if let Some(effective_text) = effective.filter(|value| !value.is_empty()) {
             let differs = authorized
                 .as_deref()
-                .is_some_and(|command| command.trim() != effective_text.trim());
-            if differs || rewritten || directed(self.model) {
+                .is_none_or(|command| command.trim() != effective_text.trim());
+            if differs || rewritten {
                 let mut extras = LABEL_DISPLAY_ONLY.to_owned();
                 if rewritten {
                     extras.push_str(LABEL_REWRITTEN);
@@ -830,14 +830,6 @@ fn command_text(model: &PermissionPromptModel) -> Option<String> {
 
 fn is_bash(tool: &ToolKey) -> bool {
     matches!(tool, ToolKey::Native(name) if name.as_ref() == "bash")
-}
-
-fn directed(model: &PermissionPromptModel) -> bool {
-    model
-        .details
-        .display
-        .as_ref()
-        .is_some_and(|display| display.effective_command.is_some())
 }
 
 fn cause_lines(details: &maki_agent::PermissionPromptDetails) -> Vec<SnapshotLine> {

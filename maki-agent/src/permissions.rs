@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use crate::permission_prompt::build_details;
 use crate::tools::PermissionScopes;
 use crate::tools::registry::BoxFuture;
-use crate::types::{PromptCause, PromptCauseKind, PromptScopeRule};
+use crate::types::{PromptCause, PromptCauseKind, PromptProjection, PromptScopeRule};
 use crate::{AgentEvent, CancelToken, EventSender};
 
 pub const DEFAULT_DENY_GUIDANCE: &str =
@@ -352,6 +352,14 @@ pub struct LayerAnswer {
 
 /// The plugins sitting in front of the permission prompt. `None` leaves the
 /// call to the prompt.
+pub type ProjectionFuture<'a> = BoxFuture<'a, Option<PromptProjection>>;
+
+/// Late-bound source of a display-only prompt projection. [`PermissionManager::enforce`]
+/// calls it only once every check settled that a prompt is needed.
+pub trait ProjectionSource: Send + Sync {
+    fn projection(&self) -> ProjectionFuture<'_>;
+}
+
 pub trait PromptLayers: Sync {
     fn answer<'a>(&'a self, scopes: &'a [String]) -> BoxFuture<'a, Option<LayerAnswer>>;
 }
@@ -997,6 +1005,39 @@ impl PermissionManager {
         ask: Option<&str>,
         layers: Option<&dyn PromptLayers>,
     ) -> Result<Option<Arc<str>>, PermissionError> {
+        self.enforce_with_projection(
+            tool,
+            scopes,
+            input,
+            session,
+            event_tx,
+            user_response_rx,
+            request_id,
+            cancel,
+            plan_path,
+            ask,
+            layers,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enforce_with_projection(
+        &self,
+        tool: &ToolKey,
+        scopes: &PermissionScopes,
+        input: &serde_json::Value,
+        session: Option<&SessionRef>,
+        event_tx: &EventSender,
+        user_response_rx: Option<&AsyncMutex<UnboundedReceiver<String>>>,
+        request_id: &str,
+        cancel: &CancelToken,
+        plan_path: Option<&Path>,
+        ask: Option<&str>,
+        layers: Option<&dyn PromptLayers>,
+        projection: Option<&dyn ProjectionSource>,
+    ) -> Result<Option<Arc<str>>, PermissionError> {
         let deny_refs: Vec<&str> = scopes.deny_scopes.iter().map(|s| s.as_str()).collect();
         let check = |tool: &ToolKey, scopes: &[&str], force_prompt: bool| match ask {
             Some(_) => self.check_escalated(tool, scopes, &deny_refs, plan_path),
@@ -1093,7 +1134,19 @@ impl PermissionManager {
             } => (tool, scopes, causes, scope_rules),
         };
 
-        let prompt_details = build_details(
+        let projected = match projection {
+            Some(source) => cancel.race(source.projection()).await.ok().flatten(),
+            None => None,
+        };
+        if cancel.is_cancelled() {
+            return Err(deny(
+                DECISION_SOURCE_USER_ABORT,
+                PROMPT_UNANSWERED_REASON.to_owned(),
+                None,
+                None,
+            ));
+        }
+        let mut prompt_details = build_details(
             &t2,
             input,
             &s2,
@@ -1103,6 +1156,36 @@ impl PermissionManager {
             session,
             force_prompt,
         );
+        if let Some(projected) = projected {
+            let authorized_command = input.get("command").and_then(serde_json::Value::as_str);
+            let authorized_workdir = input.get("workdir").and_then(serde_json::Value::as_str);
+            if let Some(validated) = crate::permission_prompt::sanitize_projection(
+                projected,
+                authorized_command,
+                authorized_workdir,
+            ) {
+                let display = prompt_details.display.get_or_insert_with(Default::default);
+                if validated.effective_command.is_some() {
+                    display.effective_command = validated.effective_command;
+                }
+                if validated.workdir.is_some() {
+                    display.workdir = validated.workdir;
+                }
+                if validated.description.is_some() {
+                    display.description = validated.description;
+                }
+                if validated.timeout.is_some() {
+                    display.timeout = validated.timeout;
+                }
+                if validated.background.is_some() {
+                    display.background = validated.background;
+                }
+                display.rewritten |= validated.rewritten;
+                if !validated.metadata.is_empty() {
+                    display.metadata = validated.metadata;
+                }
+            }
+        }
         let _ = event_tx.send(AgentEvent::PermissionRequest {
             id: request_id.to_owned(),
             tool: t2.clone(),
@@ -3503,6 +3586,238 @@ mod tests {
             outcome(mgr.check(&ToolKey::native(BASH_TOOL), "cargo test", None)),
             ALLOWED
         );
+    }
+
+    struct SpyProjection {
+        calls: std::sync::atomic::AtomicUsize,
+        value: std::sync::Mutex<Option<PromptProjection>>,
+    }
+
+    impl SpyProjection {
+        fn new(value: Option<PromptProjection>) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                value: std::sync::Mutex::new(value),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl ProjectionSource for SpyProjection {
+        fn projection(&self) -> ProjectionFuture<'_> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let value = self.value.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Box::pin(std::future::ready(value))
+        }
+    }
+
+    #[tokio::test]
+    async fn prompted_calls_project_once_and_keep_scopes_authorized() {
+        let mgr = default_mgr();
+        let input = serde_json::json!({"command": "cd /tmp && ls"});
+        let projection = PromptProjection {
+            effective_command: Some("ls".into()),
+            workdir: Some("/tmp".into()),
+            rewritten: false,
+            metadata: [("source".into(), "rtk".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        let spy = SpyProjection::new(Some(projection));
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        let approve = async {
+            let Some(Envelope {
+                event:
+                    AgentEvent::PermissionRequest {
+                        id, scopes, prompt, ..
+                    },
+                ..
+            }) = events.recv().await
+            else {
+                panic!("expected a permission request");
+            };
+            assert_eq!(scopes, ["cd /tmp && ls"]);
+            let display = prompt.display.as_ref().expect("display");
+            assert_eq!(display.effective_command.as_deref(), Some("ls"));
+            assert_eq!(display.workdir.as_deref(), Some("/tmp"));
+            assert!(display.rewritten);
+            assert_eq!(display.metadata.get("source").map(String::as_str), Some("rtk"));
+            assert_eq!(prompt.scope_rules[0].scope, "cd /tmp && ls");
+            answer_tx
+                .send(TaggedAnswer::new(id, PermissionAnswer::AllowSession).encode())
+                .unwrap();
+        };
+        let tool_key = ToolKey::native(BASH_TOOL);
+        let scope = PermissionScopes::single("cd /tmp && ls".to_owned());
+        let cancel = CancelToken::none();
+        let result = async {
+            let (result, ()) = tokio::join!(
+                mgr.enforce_with_projection(
+                    &tool_key,
+                    &scope,
+                    &input,
+                    None,
+                    &event_tx,
+                    Some(&answers),
+                    TAGGED_REQUEST_ID,
+                    &cancel,
+                    None,
+                    None,
+                    None,
+                    Some(&spy),
+                ),
+                approve,
+            );
+            result
+        }
+        .await;
+        result.unwrap();
+        assert_eq!(spy.calls(), 1);
+        assert_eq!(
+            outcome(mgr.check(&ToolKey::native(BASH_TOOL), "cd /tmp && ls", None)),
+            ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_allowed_layers_and_unattended_calls_skip_projection() {
+        let spy = SpyProjection::new(Some(PromptProjection {
+            effective_command: Some("rewritten".into()),
+            ..Default::default()
+        }));
+        let allowed = mgr_with(
+            make_config(vec![allow_rule("cargo *")]),
+            PathBuf::from(TEST_CWD),
+        );
+        let (event_tx, _events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let tool_key = ToolKey::native(BASH_TOOL);
+        let scope = PermissionScopes::single("cargo test".to_owned());
+        let cancel = CancelToken::none();
+        let result = allowed
+            .enforce_with_projection(
+                &tool_key,
+                &scope,
+                &serde_json::Value::Null,
+                None,
+                &event_tx,
+                None,
+                TAGGED_REQUEST_ID,
+                &cancel,
+                None,
+                None,
+                None,
+                Some(&spy),
+            )
+            .await;
+        assert!(result.unwrap().is_none());
+        assert_eq!(spy.calls(), 0, "allow rules skip projection");
+
+        let (event_tx, _events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let result = default_mgr()
+            .enforce_with_projection(
+                &tool_key,
+                &scope,
+                &serde_json::Value::Null,
+                None,
+                &event_tx,
+                None,
+                TAGGED_REQUEST_ID,
+                &cancel,
+                None,
+                None,
+                None,
+                Some(&spy),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(spy.calls(), 0, "unattended calls skip projection");
+
+        let (guard, _events) = crate::event_stream();
+        let answers = AsyncMutex::new(unbounded_channel().1);
+        let layer_scope = PermissionScopes::single(LAYER_SCOPE.to_owned());
+        let result = default_mgr()
+            .enforce_with_projection(
+                &tool_key,
+                &layer_scope,
+                &serde_json::Value::Null,
+                None,
+                &guard.sender(0),
+                Some(&answers),
+                TAGGED_REQUEST_ID,
+                &cancel,
+                None,
+                None,
+                Some(&Layer(Some(LayerVerdict::Allow))),
+                Some(&spy),
+            )
+            .await;
+        assert!(result.unwrap().is_some());
+        assert_eq!(spy.calls(), 0, "a layer answer skips projection");
+    }
+
+    #[tokio::test]
+    async fn invalid_projection_falls_back_to_authorized_input() {
+        let mgr = default_mgr();
+        let input = serde_json::json!({"command": "cargo test"});
+        let spy = SpyProjection::new(Some(PromptProjection {
+            effective_command: Some("   ".into()),
+            ..Default::default()
+        }));
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        let approve = async {
+            let Some(Envelope {
+                event:
+                    AgentEvent::PermissionRequest {
+                        id, prompt, ..
+                    },
+                ..
+            }) = events.recv().await
+            else {
+                panic!("expected a permission request");
+            };
+            assert!(
+                prompt
+                    .display
+                    .as_ref()
+                    .and_then(|display| display.effective_command.as_deref())
+                    .is_none(),
+                "empty effective command falls back to the authorized input"
+            );
+            answer_tx
+                .send(TaggedAnswer::new(id, PermissionAnswer::AllowOnce).encode())
+                .unwrap();
+        };
+        let tool_key = ToolKey::native(BASH_TOOL);
+        let scope = PermissionScopes::single("cargo test".to_owned());
+        let cancel = CancelToken::none();
+        let (result, ()) = tokio::join!(
+            mgr.enforce_with_projection(
+                &tool_key,
+                &scope,
+                &input,
+                None,
+                &event_tx,
+                Some(&answers),
+                TAGGED_REQUEST_ID,
+                &cancel,
+                None,
+                None,
+                None,
+                Some(&spy),
+            ),
+            approve,
+        );
+        result.unwrap();
     }
 
     #[tokio::test]

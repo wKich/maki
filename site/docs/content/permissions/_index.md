@@ -193,9 +193,11 @@ byte counts. A safe leading `cd <dir> &&` becomes a separate workdir row, and
 explicit workdir, timeout and background settings appear as metadata rows.
 
 When a tool can determine the exact execution form before display, the prompt
-shows the effective command and workdir with a display-only label. When no
-effective form is available it falls back to the authorized input. Scopes,
-rules, saved rules and decisions always use the authorized input.
+shows the effective command and workdir with a display-only label. The
+projection is computed only for calls that actually reach the prompt, is reused
+by execution when the call is approved, and falls back to the authorized input
+on timeout or failure. Scopes, rules, saved rules and decisions always use the
+authorized input.
 
 Scopes and generalized rules are deduplicated. Rules that equal their scope or
 do not widen it are hidden, each scope shows the rule it generalizes to, and

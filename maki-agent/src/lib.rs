@@ -64,7 +64,7 @@ pub use types::{
     AgentEvent, BashAnalysis, BufWatch, BufferSnapshot, CallRecord, CostTally, DoneReason,
     Envelope, EventSender, EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InputId,
     InstructionBlock, NO_FILES_FOUND, PartStatus, PermissionPromptDetails, PermissionPromptModel,
-    PromptCause, PromptCauseKind, PromptDiffBlock, PromptDisplay, PromptEffectFacts,
+    PromptCause, PromptCauseKind, PromptDiffBlock, PromptDisplay, PromptEffectFacts, PromptProjection,
     PromptHighlight, PromptLeadingCd, PromptOperator, PromptPreview, PromptRange, PromptScopeRule,
     PromptTextRange, PromptToolFacts, RunLedger, RunOrigin, RunTotals, RunTracker,
     SessionEndReason, SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle,

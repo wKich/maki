@@ -8,7 +8,7 @@ use tree_sitter::{Node, Parser};
 use crate::types::{
     BashAnalysis, PermissionPromptDetails, PromptCause, PromptDiffBlock, PromptDisplay,
     PromptEffectFacts, PromptLeadingCd, PromptOperator, PromptRange, PromptScopeRule,
-    PromptTextRange, PromptToolFacts,
+    PromptProjection, PromptTextRange, PromptToolFacts,
 };
 
 pub const BASH_TOOL_NAME: &str = "bash";
@@ -130,6 +130,101 @@ pub fn tool_facts_and_bash(
         )
     });
     (facts, bash)
+}
+
+pub const PROJECTION_MAX_COMMAND_BYTES: usize = 4096;
+pub const PROJECTION_MAX_WORKDIR_BYTES: usize = 1024;
+pub const PROJECTION_MAX_DESCRIPTION_BYTES: usize = 512;
+pub const PROJECTION_MAX_METADATA_ENTRIES: usize = 16;
+pub const PROJECTION_MAX_METADATA_KEY_BYTES: usize = 64;
+pub const PROJECTION_MAX_METADATA_VALUE_BYTES: usize = 256;
+
+fn bounded_optional(text: Option<String>, max_bytes: usize) -> Option<String> {
+    let text = text?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (bounded, _) = truncate_by_bytes(trimmed, max_bytes);
+    (!bounded.is_empty()).then_some(bounded)
+}
+
+fn truncate_by_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
+
+/// Bounds a projection supplied by a tool or plugin and drops empty fields.
+/// An empty result is `None`, and oversized values are cut at a character
+/// boundary instead of bloating the prompt event.
+pub fn validate_projection(projection: PromptProjection) -> Option<PromptProjection> {
+    sanitize(projection, None, None, false)
+}
+
+/// Like [`validate_projection`], and marks `rewritten` whenever the projected
+/// command or workdir differs from the authorized input.
+pub fn sanitize_projection(
+    projection: PromptProjection,
+    authorized_command: Option<&str>,
+    authorized_workdir: Option<&str>,
+) -> Option<PromptProjection> {
+    sanitize(projection, authorized_command, authorized_workdir, true)
+}
+
+fn sanitize(
+    projection: PromptProjection,
+    authorized_command: Option<&str>,
+    authorized_workdir: Option<&str>,
+    derive_rewritten: bool,
+) -> Option<PromptProjection> {
+    let effective_command =
+        bounded_optional(projection.effective_command, PROJECTION_MAX_COMMAND_BYTES);
+    let workdir = bounded_optional(projection.workdir, PROJECTION_MAX_WORKDIR_BYTES);
+    let description = bounded_optional(projection.description, PROJECTION_MAX_DESCRIPTION_BYTES);
+    let mut metadata = BTreeMap::new();
+    for (key, value) in projection.metadata {
+        if metadata.len() >= PROJECTION_MAX_METADATA_ENTRIES {
+            break;
+        }
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let (key, _) = truncate_by_bytes(key, PROJECTION_MAX_METADATA_KEY_BYTES);
+        let (value, _) = truncate_by_bytes(value.trim(), PROJECTION_MAX_METADATA_VALUE_BYTES);
+        if !key.is_empty() {
+            metadata.insert(key, value);
+        }
+    }
+    let mut rewritten = projection.rewritten;
+    if derive_rewritten {
+        if let Some(command) = &effective_command
+            && authorized_command.is_some_and(|authorized| authorized != command)
+        {
+            rewritten = true;
+        }
+        if let Some(workdir) = &workdir
+            && authorized_workdir != Some(workdir.as_str())
+        {
+            rewritten = true;
+        }
+    }
+    let result = PromptProjection {
+        effective_command,
+        workdir,
+        description,
+        timeout: projection.timeout,
+        background: projection.background,
+        rewritten,
+        metadata,
+    };
+    (!result.is_empty()).then_some(result)
 }
 
 pub fn normalize_description(raw: &str, excluded: &[&str]) -> Option<String> {
@@ -749,6 +844,61 @@ mod tests {
             bash.as_ref(),
         );
         assert!(facts.description.is_none());
+    }
+
+    #[test]
+    fn projection_validation_bounds_and_marks_rewrites() {
+        let valid = crate::types::PromptDisplay {
+            effective_command: Some("ls -la".into()),
+            workdir: Some("/tmp".into()),
+            description: Some("list files".into()),
+            rewritten: false,
+            metadata: [("source".into(), "rtk".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        let validated = super::sanitize_projection(valid.clone(), Some("cd /tmp && ls -la"), None)
+            .expect("valid projection");
+        assert_eq!(validated.effective_command.as_deref(), Some("ls -la"));
+        assert_eq!(validated.workdir.as_deref(), Some("/tmp"));
+        assert!(validated.rewritten);
+        assert!(super::validate_projection(crate::types::PromptDisplay::default()).is_none());
+
+        let oversized = crate::types::PromptDisplay {
+            effective_command: Some("x".repeat(10_000)),
+            workdir: Some("y".repeat(10_000)),
+            description: Some("z".repeat(10_000)),
+            metadata: (0..40)
+                .map(|i| (format!("key{i}"), "v".repeat(1000)))
+                .collect(),
+            ..Default::default()
+        };
+        let validated = super::validate_projection(oversized).expect("bounded projection");
+        assert!(validated.effective_command.unwrap().len() <= super::PROJECTION_MAX_COMMAND_BYTES);
+        assert!(validated.workdir.unwrap().len() <= super::PROJECTION_MAX_WORKDIR_BYTES);
+        assert!(validated.description.unwrap().len() <= super::PROJECTION_MAX_DESCRIPTION_BYTES);
+        assert_eq!(validated.metadata.len(), super::PROJECTION_MAX_METADATA_ENTRIES);
+        assert!(validated
+            .metadata
+            .values()
+            .all(|v| v.len() <= super::PROJECTION_MAX_METADATA_VALUE_BYTES));
+    }
+
+    #[test]
+    fn projection_serde_tolerates_old_payloads_and_unknown_keys() {
+        let old: crate::types::PermissionPromptDetails =
+            serde_json::from_value(json!({})).unwrap();
+        assert!(old.display.is_none());
+        let with_display: crate::types::PermissionPromptDetails = serde_json::from_value(json!({
+            "display": {
+                "effective_command": "ls",
+                "rewritten": true,
+                "unknown_future_key": "ignored"
+            }
+        }))
+        .unwrap();
+        let display = with_display.display.expect("display");
+        assert_eq!(display.effective_command.as_deref(), Some("ls"));
+        assert!(display.rewritten);
     }
 
     #[test]

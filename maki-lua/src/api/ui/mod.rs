@@ -1732,11 +1732,14 @@ lua_table! {
     /// `scope_rules` (each `{ scope, rule, matched_rule, held_rule, cause }`),
     /// `facts` (`description`, `workdir`, `timeout`, `background`, `paths`,
     /// `ranges`, `diffs`), `bash` (`steps`, `pipelines`, `redirects`,
-    /// `heredocs`, `complex`, `forced`), `display` (`description`, `workdir`,
-    /// `timeout`, `background`, `effective_command`, `rewritten`,
-    /// `metadata`), `preview` (`lines`, `language`, `highlighted`),
-    /// `highlight` (`theme_generation`, `lines`), `reason`, and each cause's
-    /// `scope` and `detail`. Without `session_read` every content field is
+    /// `heredocs`, `complex`, `forced`), `display` (`effective_command` as
+    /// `{ text, spans, display_only = true }` when present, plus optional
+    /// `workdir`, `description`, `rewritten` and `metadata`), `preview`
+    /// (`lines`, `language`, `highlighted`), `highlight` (`theme_generation`,
+    /// `lines`), `reason`, and each cause's `scope` and `detail`. The
+    /// `effective_command` spans are host-highlighted and `display_only` is
+    /// always true, while `input`, `scopes` and `scope_rules` still describe
+    /// the authorized call. Without `session_read` every content field is
     /// withheld, `redacted` is `true`, and maki warns once for that plugin.
     /// Structural metadata and cause kinds remain available either way.
     ///

@@ -705,10 +705,13 @@ With `session_read`, `req` also carries the content fields: `input`, `scopes`,
 `allow_scopes`, `scope_rules`, normalized tool `facts` (`description`,
 `workdir`, `timeout`, `background`, `paths`, `ranges`, `diffs`), structured
 `bash` analysis (`steps`, `pipelines`, `redirects`, `heredocs`, `complex`,
-`forced`), display-only `display` metadata (`description`, `workdir`,
-`timeout`, `background`, `effective_command`, `rewritten`, `metadata`),
-`preview` (`lines`, `language`, `highlighted`), `highlight`
-(`theme_generation`, `lines`), and each cause's `scope` and `detail`. Without
+`forced`), display-only `display` metadata (`effective_command` as
+`{ text, spans, display_only = true }` when present, plus optional `workdir`,
+`description`, `rewritten` and `metadata`), `preview` (`lines`, `language`,
+`highlighted`), `highlight` (`theme_generation`, `lines`), and each cause's
+`scope` and `detail`. The `effective_command` spans are host-highlighted,
+`display_only` is always true, and `input`, `scopes` and `scope_rules` still
+describe the authorized call. Without
 `session_read` every content field is withheld, `redacted` is `true`, and maki
 warns once for that plugin. A layer set under a ceiling that lacks
 `session_read` stays redacted even when the plugin's own grants include it.
@@ -722,6 +725,15 @@ privileged inner layer never receives content through `prev`. A privileged
 outer layer still sees its own request content, while a body returned through
 `prev` remains limited by the grants of the layers that produced it. A fully
 privileged chain receives the full highlighted default.
+
+A tool registered with `permission_display = function(input, ctx)` can supply
+the display-only effective execution form. The callback runs only when a prompt
+is needed, receives a read-only pre-permission ctx with config, output mode,
+workflow, audience, identity, cancellation and job APIs, and returns optional
+`effective_command`, `workdir`, `description`, `rewritten` and string
+`metadata`. Results are bounded and validated. The handler reads the same
+projection through `ctx:prompt_projection()`. Timeout, error or invalid data
+falls back to the authorized input and never changes scopes, rules or decisions.
 
 `ctx` carries `width` (body columns), `available_rows`, `expanded`,
 `reason` (`"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`) and

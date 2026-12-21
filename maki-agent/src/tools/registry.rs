@@ -15,7 +15,7 @@ use maki_config::Permission;
 use serde_json::{Value, json};
 
 use crate::template::Vars;
-use crate::{BufferSnapshot, ToolDoneEvent, ToolOutput};
+use crate::{BufferSnapshot, PromptProjection, ToolDoneEvent, ToolOutput};
 
 use super::hook::ToolHook;
 use super::schema::sanitize_tool_input_schema;
@@ -257,6 +257,18 @@ pub trait ToolInvocation: Send + Sync {
     }
     fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
         Box::pin(std::future::ready(None))
+    }
+    /// Optional display-only execution projection. It runs only when a prompt
+    /// is actually needed, after rules, YOLO and `permission.prompt` layers
+    /// decline to decide, and is never used for authorization.
+    fn prompt_projection<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PromptProjection>> {
+        Box::pin(std::future::ready(None))
+    }
+    fn cached_prompt_projection(&self) -> Option<PromptProjection> {
+        None
     }
     /// Runs after `ToolStart` but before permission enforcement, so a tool
     /// can paint a preview while the prompt is still up. Some call paths skip

@@ -1644,6 +1644,60 @@ mod tests {
     }
 
     #[test]
+    fn queued_prompts_keep_their_own_display_projection() {
+        use maki_agent::{
+            BashAnalysis, PermissionPromptDetails, PermissionPromptModel, PromptDisplay,
+        };
+
+        fn model(id: &str, command: &str, effective: &str) -> PermissionPromptModel {
+            PermissionPromptModel::new(
+                id.into(),
+                ToolKey::native("bash"),
+                serde_json::json!({"command": command}),
+                vec![command.into()],
+                None,
+                PermissionPromptDetails {
+                    bash: Some(BashAnalysis {
+                        steps: vec![command.into()],
+                        ..Default::default()
+                    }),
+                    display: Some(PromptDisplay {
+                        effective_command: Some(effective.into()),
+                        rewritten: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+        }
+
+        let mut prompt = PermissionPrompt::new();
+        prompt.push_model(model("first", "echo one", "printf one"), ProjectAnswers::Saved);
+        prompt.push_model(model("second", "echo two", "printf two"), ProjectAnswers::Saved);
+        let text = |req: &maki_lua::PermissionPromptViewRequest| -> String {
+            req.builtin_body
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.text.as_str())
+                .collect()
+        };
+        let theme_gen = maki_highlight::theme_generation();
+        let first = prompt
+            .view_request(1, 60, 8, PermissionViewReason::Open, 0, 0, theme_gen)
+            .expect("first");
+        assert!(text(&first).contains("printf one"));
+        assert!(text(&first).contains("display-only"));
+        assert!(!text(&first).contains("printf two"));
+
+        assert_eq!(answer(&mut prompt, key(KeyCode::Char('y'))), Some(PermissionAnswer::AllowOnce));
+        let second = prompt
+            .view_request(2, 60, 8, PermissionViewReason::Open, 0, 0, theme_gen)
+            .expect("second");
+        assert!(text(&second).contains("printf two"));
+        assert!(!text(&second).contains("printf one"));
+    }
+
+    #[test]
     fn refresh_project_answers_updates_the_front_request_once() {
         let mut prompt = PermissionPrompt::new();
         open_with(&mut prompt, ProjectAnswers::Saved);

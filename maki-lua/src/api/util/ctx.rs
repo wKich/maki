@@ -8,7 +8,7 @@ use maki_agent::cancel::CancelToken;
 use maki_agent::tools::{
     Deadline, FileKey, MAIN_TASK_ID, ToolAudience, ToolContext, ToolLive, ToolOutputMode,
 };
-use maki_agent::{AgentEvent, AgentSeed, TaskLabel, ToolPart};
+use maki_agent::{AgentEvent, AgentSeed, PromptProjection, TaskLabel, ToolPart};
 use maki_config::{AgentConfig, ToolOutputLines};
 use maki_storage::id::{MakiId, SessionRef};
 use mlua::{
@@ -175,6 +175,7 @@ pub(crate) struct LuaCtx {
     /// re-rendered.
     session_id: Option<SessionRef>,
     task_id: Option<Arc<str>>,
+    projection: Option<PromptProjection>,
     pub(crate) finish_tx: Mutex<Option<oneshot::Sender<ToolCallReply>>>,
 }
 
@@ -185,6 +186,14 @@ enum Caps {
     /// `start` runs before permission checks: it reads config and publishes
     /// previews, but dispatching tools is structurally impossible.
     Start {
+        config: Box<AgentConfig>,
+        workflow: bool,
+        audience: ToolAudience,
+        output_mode: ToolOutputMode,
+    },
+    /// `permission_display` runs before permission checks: read-only config,
+    /// output mode and identity, with no dispatch, deadline or live UI hooks.
+    Projection {
         config: Box<AgentConfig>,
         workflow: bool,
         audience: ToolAudience,
@@ -215,6 +224,7 @@ impl LuaCtx {
             tool_output_lines: ctx.tool_output_lines,
             session_id: ctx.session_id.clone(),
             task_id: ctx.task_id.clone(),
+            projection: None,
             finish_tx: Mutex::default(),
         }
     }
@@ -240,6 +250,22 @@ impl LuaCtx {
         )
     }
 
+    pub(crate) fn projection(ctx: &ToolContext) -> Self {
+        Self::new(
+            ctx,
+            Caps::Projection {
+                config: Box::new(ctx.config.clone()),
+                workflow: ctx.workflow,
+                audience: ctx.audience,
+                output_mode: ctx.output_mode,
+            },
+        )
+    }
+
+    pub(crate) fn set_projection(&mut self, projection: Option<PromptProjection>) {
+        self.projection = projection;
+    }
+
     pub(crate) fn restore(ctx: RestoreCtx) -> Self {
         Self {
             caps: Caps::Restore {
@@ -250,6 +276,7 @@ impl LuaCtx {
             tool_output_lines: ctx.tool_output_lines,
             session_id: ctx.session_id,
             task_id: ctx.task_id,
+            projection: None,
             finish_tx: Mutex::default(),
         }
     }
@@ -269,7 +296,7 @@ impl LuaCtx {
     fn config(&self) -> Option<&AgentConfig> {
         match &self.caps {
             Caps::Handler { agent } => Some(&agent.config),
-            Caps::Start { config, .. } => Some(config),
+            Caps::Start { config, .. } | Caps::Projection { config, .. } => Some(config),
             Caps::Restore { .. } => None,
         }
     }
@@ -277,7 +304,7 @@ impl LuaCtx {
     fn workflow(&self) -> Option<bool> {
         match &self.caps {
             Caps::Handler { agent } => Some(agent.workflow),
-            Caps::Start { workflow, .. } => Some(*workflow),
+            Caps::Start { workflow, .. } | Caps::Projection { workflow, .. } => Some(*workflow),
             Caps::Restore { .. } => None,
         }
     }
@@ -285,7 +312,7 @@ impl LuaCtx {
     fn audience(&self) -> Option<ToolAudience> {
         match &self.caps {
             Caps::Handler { agent } => Some(agent.audience),
-            Caps::Start { audience, .. } => Some(*audience),
+            Caps::Start { audience, .. } | Caps::Projection { audience, .. } => Some(*audience),
             Caps::Restore { .. } => None,
         }
     }
@@ -300,7 +327,7 @@ impl LuaCtx {
     fn output_mode(&self) -> ToolOutputMode {
         match &self.caps {
             Caps::Handler { agent } => agent.output_mode,
-            Caps::Start { output_mode, .. } => *output_mode,
+            Caps::Start { output_mode, .. } | Caps::Projection { output_mode, .. } => *output_mode,
             Caps::Restore { .. } => ToolOutputMode::Compact,
         }
     }
@@ -320,6 +347,7 @@ impl LuaCtx {
         match self.caps {
             Caps::Handler { .. } => "handler",
             Caps::Start { .. } => "start",
+            Caps::Projection { .. } => "projection",
             Caps::Restore { .. } => "restore",
         }
     }
@@ -389,7 +417,7 @@ impl UserData for LuaCtx {
         });
 
         methods.add_method("live_buf", |lua, this, buf: mlua::AnyUserData| {
-            if matches!(this.caps, Caps::Restore { .. }) {
+            if !matches!(this.caps, Caps::Handler { .. } | Caps::Start { .. }) {
                 return Ok(this.cap_err_pair("live_buf"));
             }
             send_live_buf(lua, &buf)?;
@@ -648,6 +676,37 @@ impl UserData for LuaCtx {
             Ok(this.agent().is_some_and(|agent| {
                 maki_agent::is_instruction_file(&agent.instruction_files, &name)
             }))
+        });
+
+        methods.add_method("prompt_projection", |lua, this, ()| {
+            let Some(projection) = &this.projection else {
+                return Ok(LuaValue::Nil);
+            };
+            let t = lua.create_table()?;
+            if let Some(command) = &projection.effective_command {
+                t.set("effective_command", command.as_str())?;
+            }
+            if let Some(workdir) = &projection.workdir {
+                t.set("workdir", workdir.as_str())?;
+            }
+            if let Some(description) = &projection.description {
+                t.set("description", description.as_str())?;
+            }
+            if let Some(timeout) = projection.timeout {
+                t.set("timeout", timeout)?;
+            }
+            if let Some(background) = projection.background {
+                t.set("background", background)?;
+            }
+            t.set("rewritten", projection.rewritten)?;
+            if !projection.metadata.is_empty() {
+                let metadata = lua.create_table()?;
+                for (key, value) in &projection.metadata {
+                    metadata.set(key.as_str(), value.as_str())?;
+                }
+                t.set("metadata", metadata)?;
+            }
+            Ok(LuaValue::Table(t))
         });
 
         methods.add_method("finish", |lua, this, val: LuaValue| {

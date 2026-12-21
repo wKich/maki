@@ -837,6 +837,28 @@ maki.api.register_tool({
     return { scopes = segments, force_prompt = false, deny_scopes = nested }
   end,
 
+  permission_display = function(input, ctx)
+    if not input.command then
+      return nil
+    end
+    local command, workdir = parse_cd_hint(input)
+    local description = description_of(input)
+    local rewritten = workdir ~= nil and input.workdir == nil
+    local projected = rtk_rewrite(command, ctx)
+    if projected then
+      command = projected
+      rewritten = true
+    end
+    local result = { effective_command = command, rewritten = rewritten }
+    if workdir then
+      result.workdir = workdir
+    end
+    if description then
+      result.description = description
+    end
+    return result
+  end,
+
   header = function(input)
     -- The body leaves out a leading `cd`, so the title keeps the directory.
     local _, workdir = parse_cd_hint(input)
@@ -892,7 +914,18 @@ maki.api.register_tool({
     end
 
     local started_at = os.time()
-    local command, workdir = parse_cd_hint(input)
+    local projection = ctx:prompt_projection()
+    local command, workdir
+    if projection then
+      command = projection.effective_command or input.command
+      workdir = projection.workdir
+    else
+      command, workdir = parse_cd_hint(input)
+      local rewritten = rtk_rewrite(command, ctx)
+      if rewritten then
+        command = rewritten
+      end
+    end
     local timeout_secs = input.timeout or opts.timeout_secs
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 
@@ -901,11 +934,6 @@ maki.api.register_tool({
     -- Code that calls bash parses the reply, so a note would corrupt it.
     local file_note = opts.file_tool_note and ctx:output_mode() ~= "full" and file_tool_note(command, ctx) or nil
     local notes = { file_note }
-
-    local rewritten = rtk_rewrite(command, ctx)
-    if rewritten then
-      command = rewritten
-    end
 
     local buf, view = create_bash_view(command, ctx)
 

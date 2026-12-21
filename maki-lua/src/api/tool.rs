@@ -20,8 +20,8 @@ use maki_agent::tools::{
     ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput,
-    ToolOutput,
+    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, PromptProjection, SharedBuf,
+    TextOutput, ToolOutput,
 };
 use maki_config::{Effect, PermissionRule, ToolKey, ToolOutputLines};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -238,6 +238,7 @@ pub(crate) struct PendingTool {
     pub(crate) start_key: Option<RegistryKey>,
     pub(crate) permission: Option<DeclaredReach<PermissionScopeSpec>>,
     pub(crate) describe_key: Option<RegistryKey>,
+    pub(crate) projection_key: Option<RegistryKey>,
 }
 
 impl PendingTool {
@@ -250,6 +251,7 @@ impl PendingTool {
             self.restore_key,
             self.start_key,
             self.describe_key,
+            self.projection_key,
             self.permission
                 .and_then(|p| p.into_scopes()?.callback_key()),
         ]
@@ -284,6 +286,7 @@ pub(crate) struct LuaTool {
     pub(crate) has_start_fn: bool,
     pub(crate) permission: Option<DeclaredReach<PermissionScopeKind>>,
     pub(crate) has_describe_fn: bool,
+    pub(crate) has_projection_fn: bool,
 }
 
 impl Tool for LuaTool {
@@ -390,12 +393,14 @@ impl Tool for LuaTool {
             plugin: Arc::clone(&self.plugin),
             has_header_fn: self.has_header_fn,
             has_start_fn: self.has_start_fn,
+            has_projection_fn: self.has_projection_fn,
             input: validated,
             tx: self.tx.clone(),
             permission_state,
             mutable_path_field: self.meta.mutable_path_field.clone(),
             timeout: self.meta.timeout,
             start_annotation: self.meta.start_annotation.clone(),
+            projection: Mutex::new(ProjectionCache::Pending),
         }))
     }
 }
@@ -405,17 +410,24 @@ enum PermissionState {
     NeedsCompute,
 }
 
+enum ProjectionCache {
+    Pending,
+    Ready(Option<PromptProjection>),
+}
+
 struct LuaToolInvocation {
     tool: Arc<str>,
     plugin: Arc<str>,
     has_header_fn: bool,
     has_start_fn: bool,
+    has_projection_fn: bool,
     input: Value,
     tx: UnboundedSender<Request>,
     permission_state: PermissionState,
     mutable_path_field: Option<Arc<str>>,
     timeout: Option<Duration>,
     start_annotation: Option<StartAnnotation>,
+    projection: Mutex<ProjectionCache>,
 }
 
 impl ToolInvocation for LuaToolInvocation {
@@ -524,6 +536,52 @@ impl ToolInvocation for LuaToolInvocation {
         }
     }
 
+    fn prompt_projection<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PromptProjection>> {
+        if !self.has_projection_fn {
+            return Box::pin(std::future::ready(None));
+        }
+        let cached = {
+            let guard = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                ProjectionCache::Ready(value) => Some(value.clone()),
+                ProjectionCache::Pending => None,
+            }
+        };
+        if let Some(value) = cached {
+            return Box::pin(std::future::ready(value));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let tx = self.tx.clone();
+        let request = Request::ComputeProjection {
+            plugin: Arc::clone(&self.plugin),
+            tool: Arc::clone(&self.tool),
+            input: self.input.clone(),
+            ctx: Box::new(LuaCtx::projection(ctx)),
+            reply: reply_tx,
+        };
+        let cache = &self.projection;
+        Box::pin(async move {
+            if tx.send(request).is_err() {
+                return None;
+            }
+            let value = reply_rx.await.ok().flatten();
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                ProjectionCache::Ready(value.clone());
+            value
+        })
+    }
+
+    fn cached_prompt_projection(&self) -> Option<PromptProjection> {
+        let guard = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            ProjectionCache::Ready(value) => value.clone(),
+            ProjectionCache::Pending => None,
+        }
+    }
+
     fn mutable_path(&self) -> Option<&Path> {
         let field = self.mutable_path_field.as_deref()?;
         let val = self.input.get(field)?.as_str()?;
@@ -535,6 +593,7 @@ impl ToolInvocation for LuaToolInvocation {
         // tool dispatched is built while its parent is being polled, and that
         // is the only moment we can tell it runs under the parent's slot.
         let nested = crate::runtime::under_inflight_slot();
+        let projection = self.cached_prompt_projection();
         let plugin = self.plugin;
         let tool = self.tool;
         let input = self.input;
@@ -558,7 +617,8 @@ impl ToolInvocation for LuaToolInvocation {
                 event_tx: ctx.event_tx.clone(),
                 tool_use_id: id,
             });
-            let lua_ctx = LuaCtx::handler(ctx);
+            let mut lua_ctx = LuaCtx::handler(ctx);
+            lua_ctx.set_projection(projection);
 
             if tx
                 .send(Request::CallTool {
@@ -796,6 +856,10 @@ fn register_prompt(
 /// when the call started. A subagent gets its own numbers. Outside a handler,
 /// as in `start` and restore, it returns `(nil, err)`.
 ///
+/// `ctx:prompt_projection()` returns the display-only projection computed for
+/// this call before the permission prompt opened, or nil when none was
+/// computed. It is read-only and never used for authorization.
+///
 /// @param spec table Tool specification:
 ///   name            (string)   Required. ASCII identifier, up to 64 chars ([a-zA-Z_][a-zA-Z0-9_]*).
 ///   description     (string)   Required. Non-empty description shown to the model.
@@ -835,6 +899,7 @@ fn register_prompt(
 ///   describe        (function) Optional. Returns a custom description string for the current context.
 ///   examples        (table)    Optional. Array of example input objects for documentation.
 ///   permission_scopes (string|function) Field name in schema (string) or `function(input)` returning a list of path scopes that need write permission. Declaring it is what puts the tool in front of the permission prompt, and it requires `permission`.
+///   permission_display (function) Optional. Called only when a prompt is needed, after rules, YOLO and `permission.prompt` layers leave the call to the user. Receives `(input, ctx)` in a read-only pre-permission ctx with config, output mode, workflow, audience, identity, cancellation and job APIs, but no dispatch, deadline, background or live UI hooks. Returns a table with optional `effective_command`, `workdir`, `description`, `rewritten` and string `metadata`. The result is bounded and validated, is display-only for the prompt, and is reused by the handler through `ctx:prompt_projection()`. Timeout, error, invalid data or an unavailable callback falls back to the authorized input and never changes scopes, rules or decisions.
 ///   permission      (string|table) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the handler calls no guarded `maki` function and no other tool. Such a tool needs no grant and is free to hand to a session. It cannot have `permission_scopes` or `mutable_path`, and older maki versions refuse it, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
 ///   mutable_path    (string)   Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
 ///   start_annotation (string|table) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
@@ -940,6 +1005,16 @@ fn register_tool(
         .map(|f| lua.create_registry_value(f))
         .transpose()?;
 
+    let projection_key = match spec.opt::<LuaValue>("permission_display")? {
+        None | Some(LuaValue::Nil) => None,
+        Some(LuaValue::Function(f)) => Some(lua.create_registry_value(f)?),
+        Some(_) => {
+            return Err(mlua::Error::runtime(
+                "register_tool: 'permission_display' must be a function",
+            ));
+        }
+    };
+
     let examples: Option<Value> =
         spec_opt::<Table>(&spec, "examples", "a table (array of example inputs)")?
             .map(|t| lua.from_value(LuaValue::Table(t)))
@@ -970,6 +1045,7 @@ fn register_tool(
             start_key,
             permission,
             describe_key,
+            projection_key,
         });
 
     Ok(())
@@ -2281,6 +2357,7 @@ mod tests {
             tool: Arc::from("test_tool"),
             plugin: Arc::from("test"),
             has_header_fn: false,
+            has_projection_fn: false,
             input,
             tx,
             permission_state: PermissionState::Ready(None),
@@ -2288,6 +2365,7 @@ mod tests {
             timeout: Some(Duration::from_secs(60)),
             start_annotation: None,
             has_start_fn: false,
+            projection: Mutex::new(ProjectionCache::Pending),
         }
     }
 
@@ -2367,6 +2445,7 @@ mod tests {
                 examples: None,
                 background_only: BackgroundOnly::default(),
             },
+            has_projection_fn: false,
             tx,
             plugin: Arc::from("test"),
             has_header_fn: false,

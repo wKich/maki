@@ -486,6 +486,10 @@ the call: the tokens in its context and its context window, as they were
 when the call started. A subagent gets its own numbers. Outside a handler,
 as in `start` and restore, it returns `(nil, err)`.
 
+`ctx:prompt_projection()` returns the display-only projection computed for
+this call before the permission prompt opened, or nil when none was
+computed. It is read-only and never used for authorization.
+
 **Parameters:**
 
 - `{spec}` (`table`) Tool specification:
@@ -527,6 +531,7 @@ as in `start` and restore, it returns `(nil, err)`.
   - `describe` (`function`) Optional. Returns a custom description string for the current context.
   - `examples` (`table`) Optional. Array of example input objects for documentation.
   - `permission_scopes` (`string|function`) Field name in schema (string) or `function(input)` returning a list of path scopes that need write permission. Declaring it is what puts the tool in front of the permission prompt, and it requires `permission`.
+  - `permission_display` (`function`) Optional. Called only when a prompt is needed, after rules, YOLO and `permission.prompt` layers leave the call to the user. Receives `(input, ctx)` in a read-only pre-permission ctx with config, output mode, workflow, audience, identity, cancellation and job APIs, but no dispatch, deadline, background or live UI hooks. Returns a table with optional `effective_command`, `workdir`, `description`, `rewritten` and string `metadata`. The result is bounded and validated, is display-only for the prompt, and is reused by the handler through `ctx:prompt_projection()`. Timeout, error, invalid data or an unavailable callback falls back to the authorized input and never changes scopes, rules or decisions.
   - `permission` (`string|table`) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the handler calls no guarded `maki` function and no other tool. Such a tool needs no grant and is free to hand to a session. It cannot have `permission_scopes` or `mutable_path`, and older maki versions refuse it, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
   - `mutable_path` (`string`) Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
   - `start_annotation` (`string|table`) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
@@ -8190,11 +8195,14 @@ request also carries content fields: `input`, `scopes`, `allow_scopes`,
 `scope_rules` (each `{ scope, rule, matched_rule, held_rule, cause }`),
 `facts` (`description`, `workdir`, `timeout`, `background`, `paths`,
 `ranges`, `diffs`), `bash` (`steps`, `pipelines`, `redirects`,
-`heredocs`, `complex`, `forced`), `display` (`description`, `workdir`,
-`timeout`, `background`, `effective_command`, `rewritten`,
-`metadata`), `preview` (`lines`, `language`, `highlighted`),
-`highlight` (`theme_generation`, `lines`), `reason`, and each cause's
-`scope` and `detail`. Without `session_read` every content field is
+`heredocs`, `complex`, `forced`), `display` (`effective_command` as
+`{ text, spans, display_only = true }` when present, plus optional
+`workdir`, `description`, `rewritten` and `metadata`), `preview`
+(`lines`, `language`, `highlighted`), `highlight` (`theme_generation`,
+`lines`), `reason`, and each cause's `scope` and `detail`. The
+`effective_command` spans are host-highlighted and `display_only` is
+always true, while `input`, `scopes` and `scope_rules` still describe
+the authorized call. Without `session_read` every content field is
 withheld, `redacted` is `true`, and maki warns once for that plugin.
 Structural metadata and cause kinds remain available either way.
 

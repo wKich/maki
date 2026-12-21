@@ -949,6 +949,8 @@ pub struct PromptDisplay {
     pub metadata: BTreeMap<String, String>,
 }
 
+pub type PromptProjection = PromptDisplay;
+
 impl PromptDisplay {
     pub fn is_empty(&self) -> bool {
         self.description.is_none()

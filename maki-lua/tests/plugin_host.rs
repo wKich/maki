@@ -6618,6 +6618,280 @@ fn bash_permission_scopes_literal_text_stays_allowed(command: &str) {
     assert!(!scopes.force_prompt, "command: {command:?}");
 }
 
+#[test]
+fn bash_permission_display_splits_cd_and_handler_reuses_it() {
+    let (reg, _host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.txt"), "hello").unwrap();
+    let dir_text = dir.path().to_str().unwrap();
+    let input = json!({ "command": format!("cd {dir_text} && cat data.txt") });
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse");
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.config.rtk = false;
+    let projection = runtime()
+        .block_on(inv.prompt_projection(&ctx))
+        .expect("projection");
+    assert_eq!(projection.effective_command.as_deref(), Some("cat data.txt"));
+    assert_eq!(projection.workdir.as_deref(), Some(dir_text));
+    assert!(projection.rewritten);
+    let output = runtime()
+        .block_on(inv.execute(&ctx))
+        .output
+        .expect("output");
+    let maki_agent::ToolOutput::Plain(text) = output else {
+        panic!("unexpected output");
+    };
+    assert_eq!(text.text, "hello");
+}
+
+#[test]
+fn bash_permission_display_keeps_explicit_workdir_without_rewriting() {
+    let (reg, _host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let dir_text = dir.path().to_str().unwrap();
+    let input = json!({ "command": "true", "workdir": dir_text });
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse");
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.config.rtk = false;
+    let projection = runtime()
+        .block_on(inv.prompt_projection(&ctx))
+        .expect("projection");
+    assert_eq!(projection.effective_command.as_deref(), Some("true"));
+    assert_eq!(projection.workdir.as_deref(), Some(dir_text));
+    assert!(!projection.rewritten);
+}
+
+const PROJECTION_TOOL: &str = "proj_tool";
+const PROJECTION_REQUEST: &str = "proj-req";
+const PROJECTION_SOURCE: &str = r#"
+local calls = 0
+maki.api.register_tool({
+  name = "proj_tool",
+  description = "projection test tool",
+  permission = "run",
+  permission_scopes = function(input)
+    return { scopes = { input.command or "x" }, force_prompt = false }
+  end,
+  permission_display = function(input, ctx)
+    calls = calls + 1
+    assert(ctx:config() ~= nil)
+    assert(ctx:output_mode() == "compact")
+    assert(ctx:workflow() == false)
+    assert(ctx:audience() ~= nil)
+    assert(ctx:cancelled() == false)
+    assert(ctx:tool_use_id() == nil)
+    assert(ctx:prompt_projection() == nil)
+    local ok, err = ctx:on_background(function() end)
+    assert(not ok and err:find("projection"))
+    local dl_ok, dl_err = ctx:set_deadline(1)
+    assert(not dl_ok and dl_err:find("projection"))
+    local fin_ok, fin_err = ctx:finish("x")
+    assert(not fin_ok and fin_err:find("projection"))
+    if input.explode then
+      error("projection boom")
+    end
+    return {
+      effective_command = "rewritten " .. input.command,
+      workdir = "/tmp",
+      description = "did it",
+      rewritten = false,
+      metadata = { source = "test" },
+      unknown_field = 42,
+    }
+  end,
+  handler = function(input, ctx)
+    local projection = ctx:prompt_projection()
+    if not projection then
+      return "no projection|" .. tostring(calls)
+    end
+    return projection.effective_command .. "|" .. projection.description .. "|" .. tostring(calls)
+  end,
+})
+"#;
+
+struct TestProjection<'a> {
+    inv: &'a dyn ToolInvocation,
+    ctx: &'a ToolContext,
+}
+
+impl maki_agent::permissions::ProjectionSource for TestProjection<'_> {
+    fn projection(&self) -> maki_agent::permissions::ProjectionFuture<'_> {
+        self.inv.prompt_projection(self.ctx)
+    }
+}
+
+fn prompting_ctx() -> ToolContext {
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let cwd = tempfile::tempdir().unwrap().keep();
+    ctx.permissions = Arc::new(maki_agent::permissions::PermissionManager::new(
+        maki_config::PermissionsConfig::default(),
+        cwd,
+        maki_config::project::ProjectConfig::discover(Path::new("/tmp")),
+        Arc::default(),
+    ));
+    ctx
+}
+
+fn projection_host() -> (Arc<ToolRegistry>, PluginHost) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source_with_permissions(
+        "projection_probe",
+        PROJECTION_SOURCE,
+        PluginPermissions::trusted(),
+    )
+    .unwrap();
+    (reg, host)
+}
+
+#[test]
+fn permission_display_runs_only_for_prompted_calls_and_is_reused_by_the_handler() {
+    use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
+
+    let (reg, _host) = projection_host();
+    let entry = reg.get(PROJECTION_TOOL).expect("tool registered");
+    let input = json!({ "command": "ls" });
+    let inv = entry.tool.parse(&input).expect("parse");
+    let (event_tx, mut events) = unbounded_channel();
+    let (answer_tx, answer_rx) = unbounded_channel::<String>();
+    let answers = Arc::new(tokio::sync::Mutex::new(answer_rx));
+    let mut ctx = prompting_ctx();
+    ctx.event_tx = maki_agent::EventSender::new(event_tx, 0);
+    ctx.user_response_rx = Some(Arc::clone(&answers));
+    let (output, ()) = runtime().block_on(async {
+        let source = TestProjection {
+            inv: inv.as_ref(),
+            ctx: &ctx,
+        };
+        let scopes = maki_agent::tools::PermissionScopes::single("ls".to_owned());
+        let tool_key = ToolKey::native(PROJECTION_TOOL);
+        let cancel = CancelToken::none();
+        let gate = ctx.permissions.enforce_with_projection(
+            &tool_key,
+            &scopes,
+            &input,
+            None,
+            &ctx.event_tx,
+            Some(answers.as_ref()),
+            PROJECTION_REQUEST,
+            &cancel,
+            None,
+            None,
+            None,
+            Some(&source),
+        );
+        let answer = async {
+            loop {
+                let envelope = events.recv().await.expect("event");
+                if let AgentEvent::PermissionRequest { id, prompt, .. } = envelope.event {
+                    let display = prompt.display.as_ref().expect("display projection");
+                    assert_eq!(display.effective_command.as_deref(), Some("rewritten ls"));
+                    assert_eq!(display.workdir.as_deref(), Some("/tmp"));
+                    assert_eq!(display.description.as_deref(), Some("did it"));
+                    assert!(display.rewritten, "host marks a changed command rewritten");
+                    assert_eq!(display.metadata.get("source").map(String::as_str), Some("test"));
+                    answer_tx
+                        .send(TaggedAnswer::new(id, PermissionAnswer::AllowOnce).encode())
+                        .unwrap();
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(gate, answer);
+        result.expect("prompt allowed");
+        let output = inv.execute(&ctx).await.output.expect("tool output");
+        (output, ())
+    });
+    let maki_agent::ToolOutput::Plain(text) = output else {
+        panic!("unexpected output");
+    };
+    assert_eq!(text.text, "rewritten ls|did it|1");
+}
+
+#[test]
+fn permission_display_skips_auto_allowed_calls() {
+    let (reg, _host) = projection_host();
+    let entry = reg.get(PROJECTION_TOOL).expect("tool registered");
+    let input = json!({ "command": "ls" });
+    let inv = entry.tool.parse(&input).expect("parse");
+    let (event_tx, mut events) = unbounded_channel();
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.event_tx = maki_agent::EventSender::new(event_tx, 0);
+    let output = runtime()
+        .block_on(inv.execute(&ctx))
+        .output
+        .expect("tool output");
+    assert!(events.try_recv().is_err(), "no prompt is emitted");
+    let maki_agent::ToolOutput::Plain(text) = output else {
+        panic!("unexpected output");
+    };
+    assert_eq!(text.text, "no projection|0");
+}
+
+#[test]
+fn permission_display_failure_falls_back_to_authorized_input() {
+    use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
+
+    let (reg, _host) = projection_host();
+    let entry = reg.get(PROJECTION_TOOL).expect("tool registered");
+    let input = json!({ "command": "ls", "explode": true });
+    let inv = entry.tool.parse(&input).expect("parse");
+    let (event_tx, mut events) = unbounded_channel();
+    let (answer_tx, answer_rx) = unbounded_channel::<String>();
+    let answers = Arc::new(tokio::sync::Mutex::new(answer_rx));
+    let mut ctx = prompting_ctx();
+    ctx.event_tx = maki_agent::EventSender::new(event_tx, 0);
+    ctx.user_response_rx = Some(Arc::clone(&answers));
+    let output = runtime().block_on(async {
+        let source = TestProjection {
+            inv: inv.as_ref(),
+            ctx: &ctx,
+        };
+        let scopes = maki_agent::tools::PermissionScopes::single("ls".to_owned());
+        let tool_key = ToolKey::native(PROJECTION_TOOL);
+        let cancel = CancelToken::none();
+        let gate = ctx.permissions.enforce_with_projection(
+            &tool_key,
+            &scopes,
+            &input,
+            None,
+            &ctx.event_tx,
+            Some(answers.as_ref()),
+            PROJECTION_REQUEST,
+            &cancel,
+            None,
+            None,
+            None,
+            Some(&source),
+        );
+        let answer = async {
+            loop {
+                let envelope = events.recv().await.expect("event");
+                if let AgentEvent::PermissionRequest { id, prompt, .. } = envelope.event {
+                    let display = prompt.display.as_ref();
+                    assert!(
+                        display.and_then(|d| d.effective_command.as_deref()).is_none(),
+                        "failed projection falls back to authorized input"
+                    );
+                    answer_tx
+                        .send(TaggedAnswer::new(id, PermissionAnswer::AllowOnce).encode())
+                        .unwrap();
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(gate, answer);
+        result.expect("prompt allowed");
+        inv.execute(&ctx).await.output.expect("tool output")
+    });
+    let maki_agent::ToolOutput::Plain(text) = output else {
+        panic!("unexpected output");
+    };
+    assert_eq!(text.text, "no projection|1");
+}
+
 /// The bash header and the shared description normalizer must agree:
 /// blank, restated, leading-cd-tail and overlong descriptions all normalize
 /// the same way in both places.
