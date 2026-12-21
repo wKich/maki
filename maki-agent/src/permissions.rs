@@ -1369,6 +1369,29 @@ pub fn generalized_scopes(tool: &ToolKey, scopes: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Advisory classification of a generalized rule that covers a wide set of
+/// calls: universal wildcards, `<command> *` command wildcards, MCP tool
+/// wildcards, and directory subtree patterns such as `src/**`.
+pub fn is_broad_rule(rule: &str) -> bool {
+    let rule = rule.trim();
+    if rule.is_empty() {
+        return false;
+    }
+    if is_universal_scope(rule) {
+        return true;
+    }
+    if rule.ends_with("/**") || rule.ends_with("\\**") || rule.ends_with("/**/") {
+        return true;
+    }
+    if rule.strip_suffix(" *").is_some() {
+        return true;
+    }
+    if rule.contains('*') {
+        return rule.contains('.') || rule.ends_with('*');
+    }
+    false
+}
+
 fn generalize_scope(tool: &ToolKey, scope: &str) -> String {
     match tool {
         ToolKey::Native(name) if name.as_ref() == BASH_TOOL => generalize_bash_segment(scope),
@@ -2458,6 +2481,24 @@ mod tests {
         let scopes = vec!["cargo test".into(), "git status".into()];
         let result = generalized_scopes(&ToolKey::native("bash"), &scopes);
         assert_eq!(result, vec!["cargo *", "git *"]);
+    }
+
+    #[test_case("*" ; "universal_star")]
+    #[test_case("**" ; "universal_double_star")]
+    #[test_case("npm *" ; "command_wildcard")]
+    #[test_case("srv.*" ; "mcp_server_wildcard")]
+    #[test_case("*.tool" ; "mcp_tool_wildcard")]
+    #[test_case("src/**" ; "directory_subtree")]
+    #[test_case("/tmp/project/**" ; "absolute_subtree")]
+    fn broad_rule_classifier_flags_broad_patterns(rule: &str) {
+        assert!(is_broad_rule(rule), "{rule}");
+    }
+
+    #[test_case("cargo test" ; "exact_command")]
+    #[test_case("src/main.rs" ; "exact_path")]
+    #[test_case("srv.tool" ; "exact_mcp_tool")]
+    fn broad_rule_classifier_keeps_exact_patterns(rule: &str) {
+        assert!(!is_broad_rule(rule), "{rule}");
     }
 
     #[test_case("webfetch", "some:scope" => "some:scope" ; "unknown_tool_preserves_exact")]

@@ -15,6 +15,7 @@ pub mod messages;
 pub(crate) mod modal;
 pub(crate) mod model_picker;
 pub(crate) mod pack_review;
+pub(crate) mod permission_body;
 pub(crate) mod permission_prompt;
 pub(crate) mod permissions_picker;
 pub(crate) mod plan_form;

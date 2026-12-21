@@ -871,6 +871,45 @@ pub struct PromptToolFacts {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PromptTextRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptOperator {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptLeadingCd {
+    pub workdir: String,
+    pub tail: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptEffectFacts {
+    pub destructive: bool,
+    pub file_write: bool,
+    pub network: bool,
+    pub privileged: bool,
+    pub substitution: bool,
+    pub loop_construct: bool,
+}
+
+impl PromptEffectFacts {
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BashAnalysis {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
@@ -882,6 +921,13 @@ pub struct BashAnalysis {
     pub heredocs: Vec<String>,
     pub complex: bool,
     pub forced: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operators: Vec<PromptOperator>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_ranges: Vec<PromptTextRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leading_cd: Option<PromptLeadingCd>,
+    pub effects: PromptEffectFacts,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -949,6 +995,8 @@ pub struct PermissionPromptDetails {
     pub causes: Vec<PromptCause>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<PromptDisplay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]

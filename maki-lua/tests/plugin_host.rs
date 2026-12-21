@@ -6618,6 +6618,37 @@ fn bash_permission_scopes_literal_text_stays_allowed(command: &str) {
     assert!(!scopes.force_prompt, "command: {command:?}");
 }
 
+/// The bash header and the shared description normalizer must agree:
+/// blank, restated, leading-cd-tail and overlong descriptions all normalize
+/// the same way in both places.
+#[test_case::test_case(json!({"command": "echo hi", "description": "   "}) ; "blank")]
+#[test_case::test_case(json!({"command": "echo hi", "description": "echo hi"}) ; "restated")]
+#[test_case::test_case(json!({"command": "cd /tmp && echo hi", "description": "echo hi"}) ; "cd_tail")]
+#[test_case::test_case(json!({"command": "echo hi", "description": "x".repeat(140)}) ; "overlong")]
+fn bash_header_and_prompt_description_agree(input: serde_json::Value) {
+    let (reg, _host) = builtins_host();
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let header = runtime().block_on(async { inv.start_header().await.text() });
+    let (facts, bash) =
+        maki_agent::permission_prompt::tool_facts_and_bash(&ToolKey::native("bash"), &input, false);
+    let description = maki_agent::permission_prompt::tool_description(
+        &ToolKey::native("bash"),
+        &input,
+        &facts,
+        bash.as_ref(),
+    );
+    let expected = description.unwrap_or_default();
+    if expected.is_empty() {
+        assert!(
+            !header.contains("echo hi"),
+            "rejected description leaked into header: {header:?}"
+        );
+    } else {
+        assert_eq!(header.trim(), expected.trim());
+    }
+}
+
 fn exec_tool_with_perms(
     perms: maki_lua::PluginPermissions,
     src: &str,

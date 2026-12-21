@@ -7,16 +7,33 @@ use tree_sitter::{Node, Parser};
 
 use crate::types::{
     BashAnalysis, PermissionPromptDetails, PromptCause, PromptDiffBlock, PromptDisplay,
-    PromptRange, PromptScopeRule, PromptToolFacts,
+    PromptEffectFacts, PromptLeadingCd, PromptOperator, PromptRange, PromptScopeRule,
+    PromptTextRange, PromptToolFacts,
 };
 
 pub const BASH_TOOL_NAME: &str = "bash";
+pub const DESCRIPTION_MAX_CHARS: usize = 120;
+pub const DESCRIPTION_TRUNCATION_MARKER: &str = "…";
 const MAX_FACT_TEXT_BYTES: usize = 4096;
 const COMPLEX_NODE_KINDS: [&str; 4] = [
     "command_substitution",
     "process_substitution",
     "subshell",
     "arithmetic_expansion",
+];
+const LOOP_NODE_KINDS: [&str; 4] = [
+    "for_statement",
+    "c_style_for_statement",
+    "while_statement",
+    "until_statement",
+];
+const PROTECTED_NODE_KINDS: [&str; 6] = [
+    "string",
+    "raw_string",
+    "ansi_c_string",
+    "heredoc_body",
+    "heredoc_redirect",
+    "comment",
 ];
 const WALK_THROUGH_KINDS: [&str; 4] = ["program", "list", "pipeline", "redirected_statement"];
 const REDIRECT_KINDS: [&str; 2] = ["file_redirect", "herestring_redirect"];
@@ -25,6 +42,18 @@ const PIPELINE_KIND: &str = "pipeline";
 const EDIT_OLD_KEYS: [&str; 2] = ["old_string", "old"];
 const EDIT_NEW_KEYS: [&str; 2] = ["new_string", "new"];
 const PATH_KEYS: [&str; 3] = ["path", "file_path", "filePath"];
+const DESTRUCTIVE_VERBS: [&str; 14] = [
+    "rm", "rmdir", "mv", "dd", "mkfs", "shred", "truncate", "chmod", "chown", "chgrp", "kill",
+    "pkill", "killall", "unlink",
+];
+const FILE_WRITE_VERBS: [&str; 7] = ["tee", "touch", "mkdir", "cp", "install", "ln", "truncate"];
+const NETWORK_VERBS: [&str; 12] = [
+    "curl", "wget", "nc", "netcat", "ncat", "ssh", "scp", "sftp", "rsync", "ftp", "telnet",
+    "socat",
+];
+const PRIVILEGED_VERBS: [&str; 5] = ["sudo", "doas", "su", "pkexec", "runuser"];
+const CD_FORBIDDEN_PLAIN: &str = "<>&|;$`()*?[]{}\\\"'";
+const CD_FORBIDDEN_DRIVE: &str = "<>&|;$`()*?[]{}\"'";
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_details(
@@ -37,7 +66,8 @@ pub fn build_details(
     session: Option<&SessionRef>,
     force_prompt: bool,
 ) -> PermissionPromptDetails {
-    let (facts, bash) = tool_facts_and_bash(tool, input, force_prompt);
+    let (mut facts, bash) = tool_facts_and_bash(tool, input, force_prompt);
+    facts.description = tool_description(tool, input, &facts, bash.as_ref());
     let display = display_from_facts(&facts);
     let allow_scopes = scope_rules
         .iter()
@@ -51,6 +81,7 @@ pub fn build_details(
         cause: causes.first().cloned(),
         causes,
         display,
+        warnings: Vec::new(),
         session_id: session.map(|s| s.as_str().to_owned()).unwrap_or_default(),
         task_id: None,
         subagent_id: None,
@@ -89,10 +120,105 @@ pub fn tool_facts_and_bash(
                 forced,
                 ..Default::default()
             },
-            |command| analyze_bash(command, forced),
+            |command| {
+                let mut analysis = analyze_bash(command, forced);
+                if facts.workdir.is_some() {
+                    analysis.leading_cd = None;
+                }
+                analysis
+            },
         )
     });
     (facts, bash)
+}
+
+pub fn normalize_description(raw: &str, excluded: &[&str]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if excluded
+        .iter()
+        .map(|value| value.trim())
+        .any(|value| !value.is_empty() && value == trimmed)
+    {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    if count <= DESCRIPTION_MAX_CHARS {
+        return Some(trimmed.to_owned());
+    }
+    let keep = DESCRIPTION_MAX_CHARS - 1;
+    let prefix: String = trimmed.chars().take(keep).collect();
+    Some(format!("{prefix}{DESCRIPTION_TRUNCATION_MARKER}"))
+}
+
+pub fn tool_description(
+    tool: &ToolKey,
+    input: &Value,
+    facts: &PromptToolFacts,
+    bash: Option<&BashAnalysis>,
+) -> Option<String> {
+    let command = input_command(input);
+    let cd_tail = bash
+        .and_then(|analysis| analysis.leading_cd.as_ref())
+        .map(|split| split.tail.as_str());
+    let excluded: Vec<&str> = command.into_iter().chain(cd_tail).collect();
+    facts
+        .description
+        .as_deref()
+        .and_then(|raw| normalize_description(raw, &excluded))
+        .or_else(|| fallback_description(tool, input, facts))
+}
+
+pub fn fallback_description(
+    tool: &ToolKey,
+    input: &Value,
+    facts: &PromptToolFacts,
+) -> Option<String> {
+    let path = facts
+        .paths
+        .first()
+        .map(String::as_str)
+        .or_else(|| input_str(input, &PATH_KEYS));
+    let range = facts.ranges.first();
+    let path_range = |path: &str| -> String {
+        match range.and_then(|r| r.start.map(|start| (start, r.end))) {
+            Some((start, Some(end))) if end >= start => format!("{path}:{start}-{end}"),
+            Some((start, None)) => format!("{path}:{start}"),
+            _ => path.to_owned(),
+        }
+    };
+    match tool {
+        ToolKey::Native(name) => match name.as_ref() {
+            "edit" => path.map(|p| format!("edit {p}")),
+            "multiedit" => path.map(|p| format!("multiedit {p}")),
+            "edit_lines" | "insert_lines" => path.map(|p| format!("edit {}", path_range(p))),
+            "write" => path.map(|p| format!("write {p}")),
+            "read" => path.map(|p| format!("read {}", path_range(p))),
+            "webfetch" => {
+                let url = input_str(input, &["url"])?;
+                match input.get("format").and_then(Value::as_str) {
+                    Some(format) if format != "markdown" => Some(format!("{url} [{format}]")),
+                    _ => Some(url.to_owned()),
+                }
+            }
+            _ => None,
+        },
+        ToolKey::McpTool { .. } | ToolKey::McpServer { .. } => Some(tool.to_string()),
+        ToolKey::Wildcard => None,
+    }
+}
+
+fn input_str<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    let object = input.as_object()?;
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
 }
 
 fn is_bash(tool: &ToolKey) -> bool {
@@ -226,26 +352,80 @@ fn truncate_text(text: &str, max_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
+pub fn split_safe_cd(command: &str) -> Option<(String, String)> {
+    let rest = command.strip_prefix("cd")?;
+    let first = rest.chars().next()?;
+    if !first.is_whitespace() {
+        return None;
+    }
+    let after_cd = rest.trim_start_matches(char::is_whitespace);
+    let token_end = after_cd
+        .find(char::is_whitespace)
+        .unwrap_or(after_cd.len());
+    let dir = &after_cd[..token_end];
+    let is_drive = dir.len() >= 3
+        && dir.as_bytes()[0].is_ascii_alphabetic()
+        && dir.as_bytes()[1] == b':'
+        && dir.as_bytes()[2] == b'\\';
+    let forbidden = if is_drive {
+        CD_FORBIDDEN_DRIVE
+    } else {
+        CD_FORBIDDEN_PLAIN
+    };
+    if dir.is_empty() || dir.chars().any(|c| forbidden.contains(c)) {
+        return None;
+    }
+    if token_end == after_cd.len() {
+        return None;
+    }
+    let after_dir = after_cd[token_end..].trim_start_matches(char::is_whitespace);
+    let before_tail = after_dir.strip_prefix("&&")?;
+    let tail_first = before_tail.chars().next()?;
+    if !tail_first.is_whitespace() {
+        return None;
+    }
+    let tail = before_tail.trim_start_matches(char::is_whitespace);
+    (!tail.is_empty()).then(|| (dir.to_owned(), tail.to_owned()))
+}
+
 pub fn analyze_bash(command: &str, forced: bool) -> BashAnalysis {
     let Some(tree) = parse_bash(command) else {
-        return BashAnalysis {
+        let mut analysis = BashAnalysis {
             steps: vec![command.trim().to_owned()],
             complex: true,
             forced,
+            leading_cd: split_safe_cd(command).map(|(workdir, tail)| PromptLeadingCd {
+                workdir,
+                tail,
+            }),
             ..Default::default()
         };
+        analysis.operators = scan_operators(command, &[]);
+        analysis.effects = effect_facts(&analysis, &command_words_from_text(command), false);
+        return analysis;
     };
     let source = command.as_bytes();
     let root = tree.root_node();
     let mut analysis = BashAnalysis {
         complex: root.has_error(),
         forced,
+        leading_cd: split_safe_cd(command).map(|(workdir, tail)| PromptLeadingCd { workdir, tail }),
         ..Default::default()
     };
-    collect_analysis(root, source, &mut analysis);
+    let mut words = Vec::new();
+    let mut has_file_redirect = false;
+    collect_analysis(
+        root,
+        source,
+        &mut analysis,
+        &mut words,
+        &mut has_file_redirect,
+    );
     if analysis.steps.is_empty() && !command.trim().is_empty() {
         analysis.steps.push(command.trim().to_owned());
     }
+    analysis.operators = scan_operators(command, &analysis.protected_ranges);
+    analysis.effects = effect_facts(&analysis, &words, has_file_redirect);
     analysis
 }
 
@@ -261,12 +441,37 @@ fn node_text<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
     node.utf8_text(source).unwrap_or("").trim()
 }
 
-fn collect_analysis(node: Node<'_>, source: &[u8], analysis: &mut BashAnalysis) {
+fn collect_analysis(
+    node: Node<'_>,
+    source: &[u8],
+    analysis: &mut BashAnalysis,
+    words: &mut Vec<String>,
+    has_file_redirect: &mut bool,
+) {
     let kind = node.kind();
     if COMPLEX_NODE_KINDS.contains(&kind) {
         analysis.complex = true;
+        analysis.effects.substitution = true;
+    }
+    if LOOP_NODE_KINDS.contains(&kind) {
+        analysis.effects.loop_construct = true;
+    }
+    if PROTECTED_NODE_KINDS.contains(&kind) {
+        let range = node.byte_range();
+        if range.start < range.end {
+            analysis.protected_ranges.push(PromptTextRange {
+                start: range.start,
+                end: range.end,
+            });
+        }
     }
     match kind {
+        "command_name" => {
+            let word = node_text(node, source);
+            if !word.is_empty() {
+                words.push(word.to_owned());
+            }
+        }
         HEREDOC_KIND => {
             let text = node_text(node, source);
             if !text.is_empty() {
@@ -277,6 +482,9 @@ fn collect_analysis(node: Node<'_>, source: &[u8], analysis: &mut BashAnalysis) 
         kind if REDIRECT_KINDS.contains(&kind) => {
             let text = node_text(node, source);
             if !text.is_empty() {
+                if kind != "herestring_redirect" && text.contains('>') {
+                    *has_file_redirect = true;
+                }
                 analysis.redirects.push(text.to_owned());
             }
         }
@@ -293,7 +501,7 @@ fn collect_analysis(node: Node<'_>, source: &[u8], analysis: &mut BashAnalysis) 
         _ => {}
     }
     for child in named_children(node) {
-        collect_analysis(child, source, analysis);
+        collect_analysis(child, source, analysis, words, has_file_redirect);
     }
     if kind != "program" {
         return;
@@ -344,12 +552,87 @@ fn collect_steps(node: Node<'_>, source: &[u8]) -> Vec<String> {
     out
 }
 
+fn is_protected(position: usize, ranges: &[PromptTextRange]) -> bool {
+    ranges
+        .iter()
+        .any(|range| position >= range.start && position < range.end)
+}
+
+fn scan_operators(command: &str, protected: &[PromptTextRange]) -> Vec<PromptOperator> {
+    let bytes = command.as_bytes();
+    let mut operators = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if is_protected(index, protected) {
+            index += 1;
+            continue;
+        }
+        let (text, len) = match &bytes[index..] {
+            [b'&', b'&', ..] => ("&&", 2),
+            [b'|', b'|', ..] => ("||", 2),
+            [b';', ..] => (";", 1),
+            [b'|', ..] => ("|", 1),
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        operators.push(PromptOperator {
+            text: text.to_owned(),
+            start: index,
+            end: index + len,
+        });
+        index += len;
+    }
+    operators
+}
+
+fn command_words_from_text(command: &str) -> Vec<String> {
+    command
+        .split(|c: char| c.is_whitespace() || ";&|".contains(c))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn effect_facts(
+    analysis: &BashAnalysis,
+    words: &[String],
+    has_file_redirect: bool,
+) -> PromptEffectFacts {
+    fn base(word: &str) -> &str {
+        word.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(word)
+            .trim_matches(|c| c == '"' || c == '\'')
+    }
+    let any_word = |verbs: &[&str]| {
+        words
+            .iter()
+            .map(|word| base(word))
+            .any(|word| verbs.contains(&word))
+    };
+    PromptEffectFacts {
+        destructive: any_word(&DESTRUCTIVE_VERBS),
+        file_write: has_file_redirect || any_word(&FILE_WRITE_VERBS),
+        network: any_word(&NETWORK_VERBS),
+        privileged: any_word(&PRIVILEGED_VERBS),
+        substitution: analysis.effects.substitution,
+        loop_construct: analysis.effects.loop_construct,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use maki_config::ToolKey;
     use serde_json::json;
+    use test_case::test_case;
 
-    use super::{analyze_bash, extract_tool_facts};
+    use super::{
+        DESCRIPTION_MAX_CHARS, DESCRIPTION_TRUNCATION_MARKER, analyze_bash,
+        extract_tool_facts, fallback_description, normalize_description, split_safe_cd,
+        tool_facts_and_bash,
+    };
     use crate::types::PromptRange;
 
     #[test]
@@ -372,6 +655,134 @@ mod tests {
         assert!(analysis.complex);
         assert!(analysis.forced);
         assert!(analysis.steps.iter().any(|s| s.contains("echo")));
+    }
+
+    #[test]
+    fn bash_analysis_collects_operators_protected_ranges_and_effects() {
+        let command = "sudo rm -rf /tmp/x && echo \"a && b\" > out.txt | cat";
+        let analysis = analyze_bash(command, false);
+        let op_texts: Vec<&str> = analysis
+            .operators
+            .iter()
+            .map(|op| op.text.as_str())
+            .collect();
+        assert_eq!(op_texts, ["&&", "|"]);
+        let quoted_amp = command.find("a && b").unwrap();
+        assert!(
+            analysis
+                .protected_ranges
+                .iter()
+                .any(|range| range.start <= quoted_amp && range.end > quoted_amp)
+        );
+        let effects = analysis.effects;
+        assert!(effects.destructive);
+        assert!(effects.privileged);
+        assert!(effects.file_write);
+        assert!(!effects.network);
+    }
+
+    #[test]
+    fn bash_analysis_marks_network_substitution_and_loops() {
+        let analysis = analyze_bash("curl https://example.com && for f in a b; do echo $f; done && echo $(date)", false);
+        assert!(analysis.effects.network);
+        assert!(analysis.effects.substitution);
+        assert!(analysis.effects.loop_construct);
+    }
+
+    #[test_case("cd /tmp && cargo test", Some(("/tmp", "cargo test")) ; "plain_dir")]
+    #[test_case("cd C:\\work && dir", Some(("C:\\work", "dir")) ; "drive_dir")]
+    #[test_case("cd \"a b\" && ls", None ; "quoted_dir")]
+    #[test_case("cd src/* && ls", None ; "globbed_dir")]
+    #[test_case("cd /tmp &&", None ; "no_tail")]
+    #[test_case("cd /tmp; ls", None ; "no_and")]
+    #[test_case("xcd /tmp && ls", None ; "not_cd")]
+    fn safe_leading_cd_splits(input: &str, expected: Option<(&str, &str)>) {
+        let got = split_safe_cd(input);
+        assert_eq!(
+            got.as_ref().map(|(dir, tail)| (dir.as_str(), tail.as_str())),
+            expected
+        );
+    }
+
+    #[test]
+    fn leading_cd_is_exposed_on_bash_analysis_unless_workdir_is_explicit() {
+        let (_, bash) = tool_facts_and_bash(
+            &ToolKey::native("bash"),
+            &json!({"command": "cd /tmp && ls"}),
+            false,
+        );
+        let split = bash.expect("bash").leading_cd.expect("leading cd");
+        assert_eq!(split.workdir, "/tmp");
+        assert_eq!(split.tail, "ls");
+
+        let (_, bash) = tool_facts_and_bash(
+            &ToolKey::native("bash"),
+            &json!({"command": "cd /tmp && ls", "workdir": "/var"}),
+            false,
+        );
+        assert!(bash.expect("bash").leading_cd.is_none());
+    }
+
+    #[test]
+    fn description_normalization_trims_rejects_and_caps() {
+        assert_eq!(normalize_description("  run tests  ", &[]).as_deref(), Some("run tests"));
+        assert_eq!(normalize_description("   ", &[]), None);
+        assert_eq!(normalize_description("cargo test", &["cargo test"]), None);
+        assert_eq!(normalize_description("ls", &["cd /tmp && ls"]), None);
+        let long = "x".repeat(DESCRIPTION_MAX_CHARS + 10);
+        let capped = normalize_description(&long, &[]).expect("capped");
+        assert_eq!(capped.chars().count(), DESCRIPTION_MAX_CHARS);
+        assert!(capped.ends_with(DESCRIPTION_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn bash_description_rejects_command_and_cd_tail() {
+        let (mut facts, bash) = tool_facts_and_bash(
+            &ToolKey::native("bash"),
+            &json!({"command": "cd /tmp && ls", "description": "ls"}),
+            false,
+        );
+        facts.description = super::tool_description(
+            &ToolKey::native("bash"),
+            &json!({"command": "cd /tmp && ls", "description": "ls"}),
+            &facts,
+            bash.as_ref(),
+        );
+        assert!(facts.description.is_none());
+    }
+
+    #[test]
+    fn fallback_descriptions_cover_known_tools() {
+        let input = json!({"path": "/tmp/a.txt", "start": 2, "end": 4});
+        let facts = extract_tool_facts(&input);
+        let cases = [
+            ("edit", "edit /tmp/a.txt"),
+            ("multiedit", "multiedit /tmp/a.txt"),
+            ("edit_lines", "edit /tmp/a.txt:2-4"),
+            ("write", "write /tmp/a.txt"),
+            ("read", "read /tmp/a.txt:2-4"),
+        ];
+        for (tool, expected) in cases {
+            assert_eq!(
+                fallback_description(&ToolKey::native(tool), &input, &facts).as_deref(),
+                Some(expected),
+                "{tool}"
+            );
+        }
+        let web = json!({"url": "https://example.com", "format": "text"});
+        let web_facts = extract_tool_facts(&web);
+        assert_eq!(
+            fallback_description(&ToolKey::native("webfetch"), &web, &web_facts).as_deref(),
+            Some("https://example.com [text]")
+        );
+        let mcp = ToolKey::McpTool {
+            server: "srv".into(),
+            tool: "probe".into(),
+        };
+        assert_eq!(
+            fallback_description(&mcp, &json!({}), &Default::default()).as_deref(),
+            Some("srv.probe")
+        );
     }
 
     #[test]

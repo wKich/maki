@@ -268,17 +268,35 @@ local function receipt(tail, path, max_bytes)
   return ("Running in the background. %s\n%s\n%s"):format(heading, shown, progress)
 end
 
+local DESCRIPTION_MAX_CHARS = 120
+local DESCRIPTION_TRUNCATION_MARKER = "…"
+
 -- The body already shows the highlighted command, so the title only carries
 -- what the model says it does. Once a model pastes the command into
 -- `description`, it copies its own past calls and keeps doing it, so a
--- description that is blank or just the command counts as none.
+-- description that is blank, restated or just the leading-`cd` tail counts as
+-- none. This mirrors the host description normalizer so header and prompt
+-- cannot disagree.
 local function description_of(input)
-  local description = input.description
-  if not description or not description:find("%S") then
+  local raw = input.description
+  if type(raw) ~= "string" then
     return nil
   end
-  if description == input.command or description == parse_cd_hint(input) then
+  local description = raw:match("^%s*(.-)%s*$")
+  if description == "" then
     return nil
+  end
+  if description == input.command then
+    return nil
+  end
+  local tail = parse_cd_hint(input)
+  if description == tail then
+    return nil
+  end
+  local chars = utf8.len(description)
+  if chars and chars > DESCRIPTION_MAX_CHARS then
+    local prefix_end = utf8.offset(description, DESCRIPTION_MAX_CHARS) - 1
+    return description:sub(1, prefix_end) .. DESCRIPTION_TRUNCATION_MARKER
   end
   return description
 end

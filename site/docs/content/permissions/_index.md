@@ -184,6 +184,42 @@ informational and never changes the decision. Layers without `session_read`
 receive structural metadata and the cause kind, while content fields stay
 redacted.
 
+### Prompt Body
+
+The built-in body is a pure view of the shared prompt model. It shows a
+normalized description, the authorized bash command with syntax highlighting,
+operator-aware wrapping, line numbers for multiline scripts, and total line and
+byte counts. A safe leading `cd <dir> &&` becomes a separate workdir row, and
+explicit workdir, timeout and background settings appear as metadata rows.
+
+When a tool can determine the exact execution form before display, the prompt
+shows the effective command and workdir with a display-only label. When no
+effective form is available it falls back to the authorized input. Scopes,
+rules, saved rules and decisions always use the authorized input.
+
+Scopes and generalized rules are deduplicated. Rules that equal their scope or
+do not widen it are hidden, each scope shows the rule it generalizes to, and
+broad rules such as `npm *`, MCP wildcards and `src/**` carry a `[broad]` flag.
+These labels are advisory and never change a decision.
+
+File previews are built from normalized input without reading files. Edits show
+input snippet diffs with `-` and `+` markers, `edit_lines` shows its line range,
+`write` labels append or replace intent when the input states it, `read` shows
+its path and range, MCP calls show pretty key/value arguments, `webfetch` shows
+URL, method and format, and unknown tools fall back to bounded pretty JSON.
+Snippets are input text, not file context.
+
+Effect hints describe syntax observed in the command, such as destructive
+verbs, redirects or file writes, network tools, privilege elevation,
+substitutions and loops. Hints are advisory labels and never block or
+auto-answer a request.
+
+Oversized commands, heredocs, content and JSON payloads are capped before
+highlighting, diffing or wrapping, and show total line and byte counts plus a
+truncated marker when needed. Long payloads fold into a compact summary with
+an expansion hint and render more lines when expanded, still within bounded
+limits. Scopes, rules, warnings and the escalation cause never fold.
+
 The keys are the same in a folder you have not
 [trusted](/docs/folder-trust/#in-an-untrusted-folder), even one with no `.maki`
 files. There `a` and `d` last for the session instead of reaching

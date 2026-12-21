@@ -1,12 +1,13 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
-use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
 use maki_agent::{
     PermissionPromptDetails, PermissionPromptModel, PromptHighlight, PromptScopeRule, SnapshotLine,
-    SnapshotSpan, SpanStyle,
 };
+use crate::components::permission_body::{self, BodyOutput};
 use maki_config::ToolKey;
 use maki_config::project::TrustState;
 use maki_lua::{PermissionPromptViewRequest, PermissionViewReason};
@@ -28,9 +29,6 @@ use crate::theme;
 const TITLE: &str = " Permission Required ";
 const COLLAPSED_BODY_ROWS: u16 = 6;
 const INDICATOR_PREFIX: &str = "  ";
-const HIGHLIGHT_MAX_BYTES: usize = 64 * 1024;
-const HIGHLIGHT_MAX_LINES: usize = 512;
-
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
     ("a", "Always (project)"),
@@ -221,6 +219,20 @@ struct PromptMetrics {
 
 /// Every request parks a tool call until it is answered, so asks that arrive
 /// while one is on screen queue up behind it instead of replacing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BodyCacheKey {
+    revision: u64,
+    width: u16,
+    expanded: bool,
+    theme_generation: u64,
+}
+
+struct BodyCache {
+    key: BodyCacheKey,
+    output: Rc<BodyOutput>,
+    builds: u64,
+}
+
 pub struct PermissionPrompt {
     /// The front is the one on screen; `state` and `buffer` belong to it and
     /// reset whenever it leaves.
@@ -232,6 +244,7 @@ pub struct PermissionPrompt {
     viewport_rows: u16,
     custom_body: Option<Vec<SnapshotLine>>,
     next_revision: u64,
+    body_cache: RefCell<Option<BodyCache>>,
 }
 
 impl Overlay for PermissionPrompt {
@@ -267,6 +280,7 @@ impl PermissionPrompt {
             viewport_rows: COLLAPSED_BODY_ROWS,
             custom_body: None,
             next_revision: 0,
+            body_cache: RefCell::new(None),
         }
     }
 
@@ -442,7 +456,9 @@ impl PermissionPrompt {
     ) -> Option<PermissionPromptViewRequest> {
         let request = self.queue.front()?;
         let details = request.details();
-        let (builtin_body, highlighted) = Self::builtin_body_for_view(request);
+        let body_output = self.cached_body(request, width, self.expanded, theme_generation);
+        let builtin_body = body_output.lines.clone();
+        let highlighted = body_output.highlighted;
         Some(PermissionPromptViewRequest {
             generation,
             tool: request.model.tool.to_string(),
@@ -610,86 +626,59 @@ impl PermissionPrompt {
         }
     }
 
-    fn builtin_body(request: &Request) -> Vec<SnapshotLine> {
-        let label = |text: &str| SnapshotSpan {
-            text: text.to_owned(),
-            style: SpanStyle::Named("tool_dim".into()),
+    fn cached_body(
+        &self,
+        request: &Request,
+        width: u16,
+        expanded: bool,
+        theme_generation: u64,
+    ) -> Rc<BodyOutput> {
+        let key = BodyCacheKey {
+            revision: request.details().request_revision,
+            width,
+            expanded,
+            theme_generation,
         };
-        let value = |text: &str| SnapshotSpan {
-            text: text.to_owned(),
-            style: SpanStyle::Named("foreground".into()),
-        };
-        let mut lines = Vec::new();
-        for (i, scope) in request.model.scopes.iter().enumerate() {
-            let label_text = if i == 0 { "  scope " } else { "      + " };
-            lines.push(SnapshotLine {
-                spans: vec![label(label_text), value(scope)],
-            });
+        let cached = self
+            .body_cache
+            .borrow()
+            .as_ref()
+            .filter(|cache| cache.key == key)
+            .map(|cache| Rc::clone(&cache.output));
+        if let Some(output) = cached {
+            return output;
         }
-        for (i, allow) in request.details().allow_scopes.iter().enumerate() {
-            let label_text = if i == 0 { "  allow " } else { "      + " };
-            lines.push(SnapshotLine {
-                spans: vec![label(label_text), value(allow)],
-            });
-        }
-        lines
+        let output = Rc::new(permission_body::build_body(
+            &request.model,
+            expanded,
+            width,
+            theme_generation,
+        ));
+        let builds = self
+            .body_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |cache| cache.builds)
+            + 1;
+        *self.body_cache.borrow_mut() = Some(BodyCache {
+            key,
+            output: Rc::clone(&output),
+            builds,
+        });
+        output
     }
 
-    fn builtin_body_for_view(request: &Request) -> (Vec<SnapshotLine>, bool) {
-        let plain = Self::builtin_body(request);
-        if request.details().bash.is_none() || plain.is_empty() {
-            return (plain, false);
-        }
-        let bytes: usize = plain
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .map(|span| span.text.len())
-            .sum();
-        if bytes > HIGHLIGHT_MAX_BYTES || plain.len() > HIGHLIGHT_MAX_LINES {
-            return (plain, false);
-        }
-        let mut highlighted = false;
-        let lines = plain
-            .into_iter()
-            .map(|line| SnapshotLine {
-                spans: line
-                    .spans
-                    .into_iter()
-                    .flat_map(|span| {
-                        let is_value =
-                            matches!(&span.style, SpanStyle::Named(name) if name == "foreground");
-                        if !is_value || span.text.is_empty() || span.text.contains('\n') {
-                            return vec![span];
-                        }
-                        let segments = maki_highlight::highlight_block("bash", &span.text);
-                        if segments.len() != 1 {
-                            return vec![span];
-                        }
-                        highlighted = true;
-                        segments[0]
-                            .iter()
-                            .map(|segment| SnapshotSpan {
-                                text: segment.text.clone(),
-                                style: SpanStyle::Inline(InlineStyle {
-                                    fg: Some(segment_color_to_span(segment.fg)),
-                                    bold: segment.bold,
-                                    italic: segment.italic,
-                                    underline: segment.underline,
-                                    ..Default::default()
-                                }),
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            })
-            .collect();
-        (lines, highlighted)
-    }
-
-    fn body_snapshot(&self, request: &Request) -> Vec<SnapshotLine> {
-        self.custom_body
+    fn body_snapshot(&self, request: &Request, width: u16) -> Vec<SnapshotLine> {
+        self.custom_body.clone().unwrap_or_else(|| {
+            self.cached_body(
+                request,
+                width,
+                self.expanded,
+                maki_highlight::theme_generation(),
+            )
+            .lines
             .clone()
-            .unwrap_or_else(|| Self::builtin_body(request))
+        })
     }
 
     fn build_top_chrome(&self, request: &Request) -> Vec<Line<'static>> {
@@ -821,7 +810,7 @@ impl PermissionPrompt {
         let inner_width = width.saturating_sub(2);
         let top = self.build_top_chrome(request);
         let body_lines: Vec<Line<'static>> = self
-            .body_snapshot(request)
+            .body_snapshot(request, inner_width)
             .iter()
             .map(snapshot_line_to_line)
             .collect();
@@ -953,25 +942,25 @@ impl PermissionPrompt {
     }
 
     #[cfg(test)]
+    fn body_build_count(&self) -> u64 {
+        self.body_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |cache| cache.builds)
+    }
+
+    #[cfg(test)]
     fn build_lines(&self) -> Vec<Line<'static>> {
         let Some(request) = self.queue.front() else {
             return vec![];
         };
         let mut lines = self.build_top_chrome(request);
-        let body = self.body_snapshot(request);
+        let body = self.body_snapshot(request, 78);
         lines.extend(body.iter().map(snapshot_line_to_line));
         let show_toggle = self.expanded || body.len() as u16 > COLLAPSED_BODY_ROWS;
         let (bottom, _) = self.build_bottom_chrome(request, show_toggle, false);
         lines.extend(bottom);
         lines
-    }
-}
-
-fn segment_color_to_span(color: maki_highlight::SegmentColor) -> SpanColor {
-    match color {
-        maki_highlight::SegmentColor::Rgb(rgb) => SpanColor::Rgb(rgb),
-        maki_highlight::SegmentColor::Ansi(index) => SpanColor::Ansi(index),
-        maki_highlight::SegmentColor::Default => SpanColor::Default(DefaultColor::Default),
     }
 }
 
@@ -1611,6 +1600,47 @@ mod tests {
                 .all(|span| !matches!(span.style, SpanStyle::Inline(_))),
             "over budget bodies stay plain"
         );
+    }
+
+    #[test]
+    fn body_cache_reuses_blocks_without_rebuild_on_measure_and_invalidates() {
+        use maki_agent::{BashAnalysis, PermissionPromptDetails, PermissionPromptModel};
+
+        let model = PermissionPromptModel::new(
+            "id".into(),
+            ToolKey::native("bash"),
+            serde_json::json!({"command": "echo hi"}),
+            vec!["echo hi".into()],
+            None,
+            PermissionPromptDetails {
+                bash: Some(BashAnalysis {
+                    steps: vec!["echo hi".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let mut prompt = PermissionPrompt::new();
+        prompt.push_model(model, ProjectAnswers::Saved);
+        let theme_gen = maki_highlight::theme_generation();
+        prompt
+            .view_request(1, 60, 8, PermissionViewReason::Open, 0, 0, theme_gen)
+            .expect("view request");
+        assert_eq!(prompt.body_build_count(), 1);
+        let _ = prompt.metrics(62, 20);
+        let _ = prompt.metrics(62, 20);
+        assert_eq!(prompt.body_build_count(), 1, "metrics reads the cached body");
+        prompt
+            .view_request(1, 40, 8, PermissionViewReason::Resize, 0, 0, theme_gen)
+            .expect("view request");
+        assert_eq!(prompt.body_build_count(), 2, "width invalidates");
+        prompt
+            .view_request(1, 40, 8, PermissionViewReason::Theme, 0, 0, theme_gen + 1)
+            .expect("view request");
+        assert_eq!(prompt.body_build_count(), 3, "theme invalidates");
+        prompt.handle_key(key(KeyCode::Char('e')));
+        let _ = prompt.metrics(42, 20);
+        assert_eq!(prompt.body_build_count(), 4, "expanded state invalidates");
     }
 
     #[test]
