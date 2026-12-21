@@ -6225,6 +6225,7 @@ fn concurrent_subagent_permission_requests_are_each_answered() {
                 scopes: vec!["ls".into()],
                 reason: None,
                 input: serde_json::Value::Null,
+                prompt: Default::default(),
             },
             subagent: Some(subagent_info_with_tx(parent, RESEARCH_NAME, Some(tx))),
             run_id: 1,
@@ -7472,6 +7473,7 @@ fn ask_permission(app: &mut App) {
         scopes: vec!["ls".into()],
         reason: None,
         input: serde_json::Value::Null,
+        prompt: Default::default(),
     }));
 }
 
@@ -7487,6 +7489,7 @@ fn permission_request_reason_reaches_the_prompt() {
         scopes: vec!["ls".into()],
         reason: Some(ASK_REASON.into()),
         input: serde_json::Value::Null,
+        prompt: Default::default(),
     }));
 
     assert!(app.permission_prompt.is_asking(FIRST_ASK));
@@ -8262,10 +8265,23 @@ fn the_event_handle_skips_lua_without_a_permission_prompt_layer() {
         queued: 0,
         project_answers: "saved",
         project_trusted: true,
+        scope_rules: Vec::new(),
+        facts: Default::default(),
+        bash: None,
+        cause: None,
+        causes: Vec::new(),
+        display: None,
+        preview: None,
+        highlight: None,
+        reason_is_content: false,
+        request_revision: 0,
+        layer_revision: 0,
+        permission_revision: 0,
         width: 40,
         available_rows: 4,
         expanded: false,
         layout_reason: PermissionViewReason::Open,
+        theme_generation: maki_highlight::theme_generation(),
         builtin_body: vec![SnapshotLine::plain("builtin".into())],
     };
     match handle.request_permission_prompt_view(req) {
@@ -8287,7 +8303,10 @@ fn the_prompt_requests_a_body_on_open_and_applies_the_reply() {
     ask_tool_permission(&mut app, "bash");
 
     let (_, screen) = draw_to_buffer(&mut app);
-    assert!(buffer_text(&screen).contains("execute"), "built-in while waiting");
+    assert!(
+        buffer_text(&screen).contains("execute"),
+        "built-in while waiting"
+    );
 
     let _ = app.tick();
     let (req, reply) = expect_view_request(&probe);
@@ -8357,6 +8376,10 @@ fn view_requests_follow_resize_expand_theme_and_drop_stale_replies() {
     let _ = app.tick();
     let (themed, reply) = expect_view_request(&probe);
     assert_eq!(themed.layout_reason, PermissionViewReason::Theme);
+    assert_ne!(themed.theme_generation, resized.theme_generation);
+    if let Some(highlight) = &themed.highlight {
+        assert_eq!(highlight.theme_generation, themed.theme_generation);
+    }
     reply
         .send(Some(body_lines(themed.generation, &["v3"])))
         .unwrap();
@@ -8405,7 +8428,9 @@ fn custom_bodies_scroll_expand_and_answer_like_the_builtin_body() {
 
     let _ = app.tick();
     let (req, reply) = expect_view_request(&probe);
-    let lines: Vec<String> = (1..=LONG_SCOPES).map(|i| format!("custom-{i:02}")).collect();
+    let lines: Vec<String> = (1..=LONG_SCOPES)
+        .map(|i| format!("custom-{i:02}"))
+        .collect();
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     reply
         .send(Some(body_lines(req.generation, &line_refs)))
@@ -8491,6 +8516,247 @@ fn an_unlayered_prompt_never_asks_the_event_handle() {
     let _ = app.tick();
     assert!(probe.try_recv_permission_view().is_none());
     assert!(rendered(&mut app).contains("execute"));
+}
+
+#[test]
+fn removing_layers_clears_the_custom_body() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let _answers = answer_channel(&mut app);
+    ask_tool_permission(&mut app, "bash");
+
+    let _ = app.tick();
+    let (req, reply) = expect_view_request(&probe);
+    reply
+        .send(Some(body_lines(req.generation, &["custom body"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("custom body"));
+
+    let (unlayered, _unlayered_probe) = probed_event_handle();
+    app.lua_event_handle = unlayered;
+    assert_eq!(app.tick(), Dirty::YES);
+    let screen = rendered(&mut app);
+    assert!(!screen.contains("custom body"), "{screen}");
+    assert!(screen.contains("execute"), "{screen}");
+}
+
+#[test]
+fn view_signature_invalidates_for_queue_trust_permission_and_layer_revisions() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let control = handle.clone();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let _answers = answer_channel(&mut app);
+    ask_tool_permission(&mut app, "bash");
+
+    let _ = app.tick();
+    let (first, reply) = expect_view_request(&probe);
+    assert_eq!(first.layout_reason, PermissionViewReason::Open);
+    assert_eq!(first.queued, 0);
+    assert_eq!(first.project_answers, "saved");
+    assert!(first.project_trusted);
+    reply
+        .send(Some(body_lines(first.generation, &["v0"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+
+    app.permission_prompt.push(
+        "perm-2".into(),
+        ToolKey::native("read"),
+        serde_json::Value::Null,
+        vec!["/tmp/second".into()],
+        None,
+        None,
+        "session".into(),
+        ProjectAnswers::Saved,
+        None,
+    );
+    let _ = app.tick();
+    let (queued, reply) = expect_view_request(&probe);
+    assert_eq!(queued.tool_id, "perm-1");
+    assert_eq!(queued.queued, 1);
+    assert_eq!(queued.layout_reason, PermissionViewReason::Open);
+    reply
+        .send(Some(body_lines(queued.generation, &["v1"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+
+    app.permissions.toggle_yolo();
+    let _ = app.tick();
+    let (permission, reply) = expect_view_request(&probe);
+    assert_ne!(permission.permission_revision, queued.permission_revision);
+    assert_eq!(permission.layout_reason, PermissionViewReason::Open);
+    reply
+        .send(Some(body_lines(permission.generation, &["v3"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+
+    control.bump_layer_revision_for_test();
+    let _ = app.tick();
+    let (layer, reply) = expect_view_request(&probe);
+    assert!(layer.layer_revision > permission.layer_revision);
+    assert_eq!(layer.layout_reason, PermissionViewReason::Open);
+    reply
+        .send(Some(body_lines(layer.generation, &["v4"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("v4"));
+}
+
+#[test]
+fn view_signature_tracks_project_answer_and_trust_changes() {
+    let state = TempDir::new().unwrap();
+    let decision = project::resolve(
+        &maki_storage::StateDir::from_path(state.path().to_path_buf()),
+        Path::new(PERMISSIONS_CWD),
+        TrustMode::Consult,
+    );
+    assert!(!decision.project_config.is_trusted());
+    let permissions = Arc::new(PermissionManager::new(
+        PermissionsConfig::default(),
+        PathBuf::from(PERMISSIONS_CWD),
+        decision.project_config,
+        Arc::default(),
+    ));
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = spawned_app(
+        tmp_tab(AppSession::new(TEST_MODEL_SPEC, TEST_CWD)),
+        permissions,
+    );
+    app.lua_event_handle = handle;
+    let _answers = answer_channel(&mut app);
+    ask_tool_permission(&mut app, "bash");
+
+    let _ = app.tick();
+    let (first, reply) = expect_view_request(&probe);
+    assert_eq!(first.project_answers, "session_only");
+    assert!(!first.project_trusted);
+    reply
+        .send(Some(body_lines(first.generation, &["v0"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+
+    let folder = TempDir::new().unwrap();
+    app.trust = TrustState::Vacant(question_about_a_folder(folder.path()));
+    let _ = app.tick();
+    let (trust, reply) = expect_view_request(&probe);
+    assert_eq!(trust.project_answers, "session_until_trusted");
+    assert!(!trust.project_trusted);
+    assert_eq!(trust.layout_reason, PermissionViewReason::Open);
+    reply
+        .send(Some(body_lines(trust.generation, &["v1"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("v1"));
+}
+
+#[test]
+fn view_requests_coalesce_per_frame_and_scroll_or_repaint_calls_no_lua() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let _answers = answer_channel(&mut app);
+    push_long_permission(&mut app, "perm-1");
+
+    let _ = app.tick();
+    let (first, reply) = expect_view_request(&probe);
+    let lines: Vec<String> = (1..=20).map(|i| format!("custom-{i:02}")).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    reply
+        .send(Some(body_lines(first.generation, &refs)))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("custom-01"));
+
+    app.terminal_area = Rect::new(0, 0, TEST_AREA.width - 6, TEST_AREA.height);
+    app.terminal_area = Rect::new(0, 0, TEST_AREA.width - 12, TEST_AREA.height);
+    app.permission_prompt.push(
+        "perm-2".into(),
+        ToolKey::native("read"),
+        serde_json::Value::Null,
+        vec!["/tmp/second".into()],
+        None,
+        None,
+        "session".into(),
+        ProjectAnswers::Saved,
+        None,
+    );
+    let _ = app.tick();
+    let (coalesced, reply) = expect_view_request(&probe);
+    assert_eq!(coalesced.queued, 1);
+    assert!(coalesced.width < first.width);
+    assert!(
+        probe.try_recv_permission_view().is_none(),
+        "one request per frame"
+    );
+    assert!(
+        rendered(&mut app).contains("custom-01"),
+        "the last valid body stays while a reply is in flight"
+    );
+    reply
+        .send(Some(body_lines(coalesced.generation, &refs)))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Char('j'));
+    }
+    let _ = app.tick();
+    let _ = draw_to_buffer(&mut app);
+    let _ = app.tick();
+    assert!(
+        probe.try_recv_permission_view().is_none(),
+        "scroll and repaint do not call Lua"
+    );
+}
+
+#[test]
+fn queue_advance_resets_scroll_expansion_and_custom_body() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let mut answers = answer_channel(&mut app);
+    push_long_permission(&mut app, "perm-1");
+    app.permission_prompt.push(
+        "perm-2".into(),
+        ToolKey::native("read"),
+        serde_json::Value::Null,
+        vec!["/tmp/second".into()],
+        None,
+        None,
+        "session".into(),
+        ProjectAnswers::Saved,
+        None,
+    );
+
+    let _ = app.tick();
+    let (first, reply) = expect_view_request(&probe);
+    let lines: Vec<String> = (1..=20).map(|i| format!("custom-{i:02}")).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    reply
+        .send(Some(body_lines(first.generation, &refs)))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    press(&mut app, KeyCode::Char('e'));
+    let _ = app.tick();
+    let (_expand, _expand_reply) = expect_view_request(&probe);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Char('j'));
+    }
+    assert!(app.permission_prompt.expanded());
+
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(answers.try_recv().unwrap(), allow_once("perm-1"));
+    assert!(!app.permission_prompt.expanded());
+    let _ = app.tick();
+    let (second, _second_reply) = expect_view_request(&probe);
+    assert_eq!(second.tool_id, "perm-2");
+    assert_eq!(second.layout_reason, PermissionViewReason::Open);
+    let screen = rendered(&mut app);
+    assert!(!screen.contains("custom-01"), "{screen}");
+    assert!(screen.contains("/tmp/second"), "{screen}");
 }
 
 #[test]
@@ -13865,6 +14131,7 @@ fn a_moved_subagent_asking_after_its_turn_ended_gets_its_answer() {
             scopes: vec!["ls".into()],
             reason: None,
             input: serde_json::Value::Null,
+            prompt: Default::default(),
         },
     );
     assert!(app.permission_prompt.is_open());
@@ -13890,6 +14157,7 @@ fn esc_cannot_cancel_the_turn_over_a_moved_subagents_ask() {
             scopes: vec!["ls".into()],
             reason: None,
             input: serde_json::Value::Null,
+            prompt: Default::default(),
         },
     );
 

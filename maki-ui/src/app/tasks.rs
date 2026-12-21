@@ -1018,6 +1018,7 @@ mod tests {
             scopes: vec![],
             reason: None,
             input: serde_json::Value::Null,
+            prompt: Default::default(),
         }));
         assert!(app.permission_prompt.is_open());
 
@@ -1062,6 +1063,7 @@ mod tests {
                     scopes: vec![],
                     reason: None,
                     input: serde_json::Value::Null,
+                    prompt: Default::default(),
                 },
             );
         }

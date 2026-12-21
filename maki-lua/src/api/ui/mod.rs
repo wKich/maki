@@ -32,7 +32,10 @@ pub(crate) mod marks;
 pub(crate) mod syntax;
 pub(crate) mod win;
 
-use crate::runtime::{Lineage, highlight_job, plugin_loaded, with_task_bufs};
+use crate::runtime::{
+    Lineage, VIEW_COMMAND_ERR, highlight_job, in_view_scope, plugin_loaded, reject_view_command,
+    view_scope_inert, with_task_bufs,
+};
 use marks::{InputRule, InputRuleStore, PatternRule, parse_mark, parse_pushed_mark};
 use syntax::parse_syntax;
 
@@ -279,6 +282,12 @@ pub(crate) fn parse_footer(tbl: &Table) -> LuaResult<Vec<(String, String)>> {
 /// `nvim_create_buf(false, true)`. A buffer belongs to the task that
 /// made it, so this throws at a plugin's top level.
 ///
+/// Inside a `ui.permission_prompt` view, every created buffer is temporary
+/// even without `scratch = true`: it does not claim the live tool output slot,
+/// and the host snapshots the returned body at the reply boundary so later
+/// mutations do not change the display. Temporary buffers, including handlers
+/// registered with `buf:on`, are released when the view request ends.
+///
 /// @param opts table? Optional. `scratch` (boolean) keeps the buffer out of the live slot, default false.
 /// @return (Buf) Buffer handle.
 /// @example
@@ -292,8 +301,9 @@ pub(crate) fn parse_footer(tbl: &Table) -> LuaResult<Vec<(String, String)>> {
 #[lua_fn]
 fn buf(lua: &Lua, opts: Option<Table>) -> LuaResult<buf::BufHandle> {
     let scratch = opts.and_then(|t| t.opt_bool("scratch")).unwrap_or(false);
+    let temporary = scratch || in_view_scope(lua);
     with_task_bufs(lua, |store| {
-        if scratch {
+        if temporary {
             buf::BufHandle::scratch()
         } else {
             store.create_live()
@@ -516,11 +526,14 @@ fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<Table> 
 /// maki.ui.flash("Copied to clipboard!")
 #[lua_fn]
 fn flash(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     #[ctx] plugin: Arc<str>,
     msg: String,
 ) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.ui.flash") {
+        return Ok(());
+    }
     if ui_send(tx.as_ref(), UiAction::Flash(msg.clone())).is_err() {
         tracing::info!(plugin = %plugin, "{msg}");
     }
@@ -543,10 +556,13 @@ fn flash(
 /// maki.ui.set_window_title("")
 #[lua_fn]
 fn set_window_title(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     title: String,
 ) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.ui.set_window_title") {
+        return Ok(());
+    }
     let _ = ui_send(tx.as_ref(), UiAction::SetWindowTitle(title));
     Ok(())
 }
@@ -568,6 +584,9 @@ fn set_window_title(
 /// maki.keymap.set("n", "i", function() maki.ui.set_mode("i") end)
 #[lua_fn]
 fn set_mode(lua: &Lua, #[ctx] plugin: Arc<str>, mode: String) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.ui.set_mode") {
+        return Ok(());
+    }
     switch_mode(lua, InputMode::parse(&mode)?, &plugin);
     Ok(())
 }
@@ -602,6 +621,9 @@ fn set_cursor_shape(
     shape: String,
     opts: Option<Table>,
 ) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.ui.set_cursor_shape") {
+        return Ok(());
+    }
     if let Some(opts) = &opts {
         reject_unknown_fields(opts, CURSOR_SHAPE_OPTIONS, SET_CURSOR_SHAPE)?;
     }
@@ -653,11 +675,14 @@ fn non_blank(opts: &Table, key: &str, err: &'static str) -> LuaResult<String> {
 /// maki.ui.chat_item({ id = id, session = sid, title = cmd, status = "done", detail = "exited (code 0)" })
 #[lua_fn]
 fn chat_item(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     #[ctx] plugin: Arc<str>,
     opts: Table,
 ) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.ui.chat_item") {
+        return Ok(());
+    }
     let id = non_blank(&opts, "id", CHAT_ITEM_ID_ERR)?;
     let session_raw: String = opts
         .opt("session")?
@@ -725,6 +750,9 @@ fn chat_item(
 /// maki.ui.status_segment(nil) -- remove all of this plugin's
 #[lua_fn]
 fn status_segment(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.ui.status_segment") {
+        return Ok(());
+    }
     let Some(opts) = opts else {
         if let Some(mut store) = lua.app_data_mut::<HintStore>() {
             store.remove_segments(&plugin);
@@ -831,6 +859,9 @@ async fn action(
     #[ctx] caller: PluginReach,
     name: String,
 ) -> LuaResult<Pair<bool>> {
+    if view_scope_inert(&lua, "maki.ui.action") {
+        return Ok(err_pair(VIEW_COMMAND_ERR));
+    }
     let Ok(builtin) = name.parse::<BuiltinAction>() else {
         return run_plugin_action(&lua, tx.as_ref(), &name, &plugin, &caller).await;
     };
@@ -853,6 +884,9 @@ async fn input_roundtrip(
     tx: Option<&UnboundedSender<UiAction>>,
     req: InputRequest,
 ) -> LuaResult<Pair<mlua::Value>> {
+    if view_scope_inert(&lua, "maki.ui.input") {
+        return Ok(err_pair(VIEW_COMMAND_ERR));
+    }
     ui_json_roundtrip(&lua, tx, |reply_tx| UiAction::Input { req, reply_tx }).await
 }
 
@@ -990,6 +1024,9 @@ async fn input_edit(
     #[ctx] caller: PluginReach,
     opts: Table,
 ) -> LuaResult<Pair<mlua::Value>> {
+    if view_scope_inert(&lua, "maki.ui.input_edit") {
+        return Ok(err_pair(VIEW_COMMAND_ERR));
+    }
     reject_unknown_fields(&opts, EDIT_OPTIONS, INPUT_EDIT)?;
     let edits = match opts
         .opt::<Table>("edits")?
@@ -1077,6 +1114,9 @@ async fn input_decorate(
     #[ctx] plugin: Arc<str>,
     opts: Table,
 ) -> LuaResult<Pair<mlua::Value>> {
+    if view_scope_inert(&lua, "maki.ui.input_decorate") {
+        return Ok(err_pair(VIEW_COMMAND_ERR));
+    }
     reject_unknown_fields(&opts, DECORATE_OPTIONS, INPUT_DECORATE)?;
     let decorate = InputDecorate {
         version: required(&opts, INPUT_DECORATE, "version")?,
@@ -1156,6 +1196,9 @@ async fn input_submit(
     #[ctx] caller: PluginReach,
     opts: Table,
 ) -> LuaResult<Pair<mlua::Value>> {
+    if view_scope_inert(&lua, "maki.ui.input_submit") {
+        return Ok(err_pair(VIEW_COMMAND_ERR));
+    }
     reject_unknown_fields(&opts, SUBMIT_OPTIONS, INPUT_SUBMIT)?;
     let req = InputRequest::Submit(InputSubmit {
         version: required(&opts, INPUT_SUBMIT, "version")?,
@@ -1222,6 +1265,9 @@ async fn input_submit(
 /// })
 #[lua_fn]
 fn input_rules(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Table) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.ui.input_rules") {
+        return Ok(());
+    }
     let fail = |msg: String| mlua::Error::runtime(format!("{INPUT_RULES}: {msg}"));
     reject_unknown_fields(&opts, RULE_OPTIONS, INPUT_RULES)?;
     let ns: String = required(&opts, INPUT_RULES, "ns")?;
@@ -1273,10 +1319,13 @@ fn text_edit(edit: &Table) -> LuaResult<TextEdit> {
 /// end
 #[lua_fn]
 async fn open_editor(
-    _lua: Lua,
+    lua: Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     path: String,
 ) -> LuaResult<i32> {
+    if view_scope_inert(&lua, "maki.ui.open_editor") {
+        return Ok(-1);
+    }
     let path = PathBuf::from(path);
     Ok(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::OpenEditor {
         path,
@@ -1353,6 +1402,7 @@ fn open_win(
     buf: mlua::AnyUserData,
     opts: Table,
 ) -> LuaResult<WinHandle> {
+    reject_view_command(lua, "maki.ui.open_win")?;
     let buf_handle = buf.borrow::<buf::BufHandle>()?;
     let session = session_opt(OPEN_WIN, &opts)?.or_else(|| Lineage::current(lua).session);
     let focus = opts.opt_bool("focus").unwrap_or(true);
@@ -1451,6 +1501,9 @@ fn set_status_hint(
     spans: mlua::Value,
     opts: Option<Table>,
 ) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.ui.set_status_hint") {
+        return Ok(());
+    }
     let session = match &opts {
         Some(opts) => {
             reject_unknown_fields(opts, &[SESSION_OPT], SET_STATUS_HINT)?;
@@ -1656,29 +1709,76 @@ lua_table! {
     /// ### Permission prompt body
     ///
     /// The `ui.permission_prompt` slot formats the body of the permission
-    /// prompt. Its default is the built-in body, a `Buf` with the requested
-    /// scopes and allow scopes. A layer takes
+    /// prompt. Its default is the host-highlighted built-in body, a `Buf` with
+    /// the requested scopes and allow scopes. A layer takes
     /// `function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }` to
     /// replace the body, or nothing or `prev(req, ctx)` to defer. The body
     /// renders only inside the host-owned viewport. The header, notices,
     /// hints, scroll and expand keys, answer keys, confirmations, deny editor,
     /// queue and panel layout stay host-owned. Custom views apply only to the
     /// TUI and do not change ACP, SDK, headless, print, session files or
-    /// permission decisions.
+    /// permission decisions. When no plugin layers the slot, maki draws the
+    /// built-in body directly and never calls Lua or pre-highlights a view.
     ///
-    /// `req` is read-only and carries `tool`, `tool_id`, `reason`,
-    /// `subagent_id`, `task_id`, `session_id`, `queued`, `project_answers`,
-    /// `project_trusted` and `redacted`. With `session_read` it also carries
-    /// `input`, `scopes` and `allow_scopes`. Without `session_read` those
-    /// fields are withheld, `redacted` is `true`, and maki warns once for the
-    /// plugin. Structural metadata remains available either way.
+    /// `req` is read-only and carries `tool`, `tool_id`, `subagent_id`,
+    /// `task_id`, `session_id`, `queued`, `project_answers`,
+    /// `project_trusted`, `request_revision`, `layer_revision`,
+    /// `permission_revision`, `redacted`, `cause` and `causes`. A cause is
+    /// `{ kind }`, one of `"no_matching_allow_rule"`, `"outside_cwd"`,
+    /// `"rule_held_or_escaped"`, `"plugin_escalation"` or
+    /// `"forced_or_complex_construct"`. `reason` appears when the request
+    /// reason is not content, or with `session_read`. With `session_read` the
+    /// request also carries content fields: `input`, `scopes`, `allow_scopes`,
+    /// `scope_rules` (each `{ scope, rule, matched_rule, held_rule, cause }`),
+    /// `facts` (`description`, `workdir`, `timeout`, `background`, `paths`,
+    /// `ranges`, `diffs`), `bash` (`steps`, `pipelines`, `redirects`,
+    /// `heredocs`, `complex`, `forced`), `display` (`description`, `workdir`,
+    /// `timeout`, `background`, `effective_command`, `rewritten`,
+    /// `metadata`), `preview` (`lines`, `language`, `highlighted`),
+    /// `highlight` (`theme_generation`, `lines`), `reason`, and each cause's
+    /// `scope` and `detail`. Without `session_read` every content field is
+    /// withheld, `redacted` is `true`, and maki warns once for that plugin.
+    /// Structural metadata and cause kinds remain available either way.
     ///
-    /// `ctx` carries `width` (body columns), `available_rows`, `expanded` and
-    /// `reason`: `"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`.
+    /// Redaction is per layer and attenuates inward: an inner layer and the
+    /// default `prev` run under the intersection of their own grants and
+    /// ceiling with every outer layer's effective grants. An unprivileged
+    /// outer layer wrapping a privileged inner layer never receives content
+    /// through `prev`. A privileged outer layer still sees its own request
+    /// content, while a body returned through `prev` stays limited by the
+    /// layers that produced it.
+    ///
+    /// `ctx` carries `width` (body columns), `available_rows`, `expanded`,
+    /// `reason` (`"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`)
+    /// and `theme_generation`. There is no layer presence flag: the host skips
+    /// Lua entirely when no layer exists. A theme change bumps the generation
+    /// and re-requests the view with the `"theme"` reason.
+    ///
+    /// A layer may create a `Buf` in the view with or without `scratch = true`.
+    /// View buffers are temporary: a non-scratch buffer does not claim the live
+    /// tool output slot, and the returned body is converted to an immutable
+    /// snapshot at the reply boundary, so later mutations do not change what
+    /// renders. Click and change handlers registered with `buf:on` stay on the
+    /// temporary buffer. Host commands called from the view, such as UI
+    /// actions, keymap or tool changes, window changes and input edits, are
+    /// ignored or rejected with a log. Temporary buffers and their tracked
+    /// handlers are released when the request scope ends.
+    ///
+    /// The host pre-highlights the default body with the shared block cache and
+    /// current theme generation, so synchronous layers receive prepared
+    /// highlight data and never call async `maki.ui.highlight`. A default body
+    /// over the host budget (64 KiB or 512 lines) falls back to plain
+    /// snapshots.
+    ///
     /// The chain runs synchronously on the Lua thread and must not await. It
-    /// has 500 ms to answer. A throw, invalid return, timeout or yielded call
-    /// falls back to the built-in body for that request and never blocks an
-    /// answer. Layering costs no permission. Only content fields need
+    /// has one shared 500 ms deadline. A throw, invalid return (a non-`Buf`, a
+    /// table without a `body`, or a function), yield or deadline expiry falls
+    /// back to the built-in body for that request. Each failure is logged with
+    /// slot, plugin, error, request id, generation, layout reason, width and
+    /// rows. When the shared deadline abandons the chain, the log names the
+    /// active layer. Repeated failures are logged per generation and do not
+    /// disable the layer for later requests. The prompt stays open and
+    /// answerable. Layering costs no permission. Only content fields need
     /// `session_read`.
     ///
     /// ```lua

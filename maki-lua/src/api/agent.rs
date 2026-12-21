@@ -62,7 +62,9 @@ use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind};
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
-use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui};
+use crate::runtime::{
+    CANCELLED_MSG, VIEW_COMMAND_ERR, active_task_cancel, host_ui, view_scope_inert,
+};
 
 const INTERRUPT_OPT: &str = "interrupt";
 const ON_EVENT_OPT: &str = "on_event";
@@ -1095,6 +1097,9 @@ async fn call_tool(
     input: LuaValue,
     opts: Option<Table>,
 ) -> LuaResult<(Option<String>, Option<String>, Option<&'static str>)> {
+    if view_scope_inert(&lua, "maki.agent.call_tool") {
+        return Ok((None, Some(VIEW_COMMAND_ERR.to_owned()), None));
+    }
     let done = match dispatch_child(&lua, ctx, &name, &input, opts).await? {
         Ok(done) => done,
         Err(e) => return Ok((None, Some(e), None)),
@@ -3793,6 +3798,7 @@ mod tests {
             scopes: Vec::new(),
             reason: None,
             input: serde_json::Value::Null,
+            prompt: Default::default(),
         }
     }
 

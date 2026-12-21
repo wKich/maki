@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::{Future, ready};
 use std::mem;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -178,6 +179,13 @@ impl SlotStore {
         }
         self.layered.stages.store(Arc::new(stages));
         self.layered.surfaces.store(Arc::new(surfaces));
+        self.layered.layer_revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn touch_permissions(&self) {
+        self.layered
+            .permission_revision
+            .fetch_add(1, Ordering::Release);
     }
 }
 
@@ -199,6 +207,8 @@ pub struct LayeredTools {
     /// roundtrip. The agent loop reads it too, so it never leaves its thread for
     /// a slot nobody wrapped.
     surfaces: ArcSwap<HashSet<Arc<str>>>,
+    layer_revision: AtomicU64,
+    permission_revision: AtomicU64,
 }
 
 impl LayeredTools {
@@ -210,6 +220,19 @@ impl LayeredTools {
     /// Whether any plugin is layering the host surface {slot}.
     pub fn layers_surface(&self, slot: &str) -> bool {
         self.surfaces.load().contains(slot)
+    }
+
+    pub fn layer_revision(&self) -> u64 {
+        self.layer_revision.load(Ordering::Acquire)
+    }
+
+    pub fn permission_revision(&self) -> u64 {
+        self.permission_revision.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn bump_layer_revision(&self) {
+        self.layer_revision.fetch_add(1, Ordering::Release);
     }
 
     /// Stands in for a plugin host with {slots} layered, for tests that drive
@@ -615,6 +638,13 @@ pub(crate) async fn run_host_chain_with(
 
 type LayerArgs = Arc<dyn Fn(&Lua, &SlotLayer) -> LuaResult<MultiValue> + Send + Sync>;
 
+pub(crate) trait SyncChainObserver: Send + Sync {
+    fn layer_entered(&self, _layer: &SlotLayer) {}
+    fn layer_left(&self, _layer: &SlotLayer) {}
+    fn layer_failed(&self, _layer: &SlotLayer, _error: &mlua::Error) {}
+    fn layer_answered(&self, _layer: &SlotLayer, _value: &MultiValue) {}
+}
+
 #[derive(Clone)]
 struct SyncChain {
     lua: Lua,
@@ -622,6 +652,7 @@ struct SyncChain {
     default: Function,
     layers: Arc<[SlotLayer]>,
     args_for: LayerArgs,
+    observer: Option<Arc<dyn SyncChainObserver>>,
 }
 
 fn make_sync_prev(chain: &SyncChain, idx: usize, state: &PrevCell) -> LuaResult<Function> {
@@ -649,6 +680,10 @@ fn make_sync_prev(chain: &SyncChain, idx: usize, state: &PrevCell) -> LuaResult<
     })
 }
 
+fn is_nil_answer(values: &MultiValue) -> bool {
+    values.front().is_none_or(Value::is_nil)
+}
+
 fn invoke_chain_sync(chain: SyncChain, idx: usize) -> LuaResult<MultiValue> {
     let Some(layer) = idx.checked_sub(1).map(|i| chain.layers[i].clone()) else {
         return chain.default.call(MultiValue::new());
@@ -657,7 +692,31 @@ fn invoke_chain_sync(chain: SyncChain, idx: usize) -> LuaResult<MultiValue> {
     let prev = make_sync_prev(&chain, idx, &state)?;
     let mut args = (chain.args_for)(&chain.lua, &layer)?;
     args.push_front(Value::Function(prev));
-    layer.func.call::<MultiValue>(args)
+    if let Some(observer) = &chain.observer {
+        observer.layer_entered(&layer);
+    }
+    let result = layer.func.call::<MultiValue>(args);
+    if let Err(error) = &result
+        && let Some(observer) = &chain.observer
+    {
+        observer.layer_failed(&layer, error);
+    }
+    if let Some(observer) = &chain.observer {
+        observer.layer_left(&layer);
+    }
+    let values = result?;
+    let reached = take_state(&state, PrevState::Expired);
+    if is_nil_answer(&values) {
+        return match reached {
+            PrevState::Armed => invoke_chain_sync(chain, idx - 1),
+            PrevState::Done(result) => result,
+            _ => Ok(values),
+        };
+    }
+    if let Some(observer) = &chain.observer {
+        observer.layer_answered(&layer, &values);
+    }
+    Ok(values)
 }
 
 /// [`run_host_chain_with`] for a rendering seam that must stay synchronous: a
@@ -670,6 +729,7 @@ pub(crate) fn run_host_chain_sync_with(
     default: Function,
     args_for: impl Fn(&Lua, &SlotLayer) -> LuaResult<MultiValue> + Send + Sync + 'static,
     allow_layer: &dyn Fn(&SlotLayer, &str) -> bool,
+    observer: Option<Arc<dyn SyncChainObserver>>,
 ) -> LuaResult<Option<MultiValue>> {
     let Some((_, _, _, found)) = snapshot(lua, name) else {
         return Ok(None);
@@ -690,6 +750,7 @@ pub(crate) fn run_host_chain_sync_with(
         default,
         layers,
         args_for: Arc::new(args_for),
+        observer,
     };
     invoke_chain_sync(chain, len).map(Some)
 }
@@ -901,11 +962,15 @@ pub(crate) fn parse_capability(
 ///
 /// `ui.permission_prompt` formats the body of the permission prompt. A layer
 /// takes `function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }`,
-/// or defers with `nil` or `prev(req, ctx)`. The chain is synchronous, has
-/// 500 ms and falls back to the built-in body on failure. `session_read`
-/// gates `input`, `scopes` and `allow_scopes`. Without it `req.redacted` is
-/// `true` and maki warns once. See
-/// [`maki.ui`](/docs/lua-api/#maki-ui-permission-prompt-body).
+/// or defers with `nil` or `prev(req, ctx)`. The host skips Lua and
+/// pre-highlighting when no layer exists. The chain is synchronous, shares one
+/// 500 ms deadline and falls back to the built-in body on any failure. Each
+/// layer sees a view built for its own grants and ceiling, and redaction
+/// attenuates inward through `prev`. `session_read` gates every content field,
+/// including `input`, `scopes`, `allow_scopes`, normalized tool facts, bash
+/// analysis, display metadata, previews, highlights and content-bearing
+/// reasons. Without it `req.redacted` is `true` and maki warns once per plugin.
+/// See [`maki.ui`](/docs/lua-api/#maki-ui-permission-prompt-body).
 ///
 /// Wrapping a slot another plugin declared steers a chain that plugin's
 /// callers trust, so it costs whatever the owner priced it at in

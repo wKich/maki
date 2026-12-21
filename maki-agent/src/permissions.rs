@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use maki_config::{
@@ -14,8 +14,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{info, warn};
 
+use crate::permission_prompt::build_details;
 use crate::tools::PermissionScopes;
 use crate::tools::registry::BoxFuture;
+use crate::types::{PromptCause, PromptCauseKind, PromptScopeRule};
 use crate::{AgentEvent, CancelToken, EventSender};
 
 pub const DEFAULT_DENY_GUIDANCE: &str =
@@ -96,6 +98,8 @@ pub enum PermissionCheck {
         tool: ToolKey,
         scopes: Vec<String>,
         force_prompt: bool,
+        causes: Vec<PromptCause>,
+        scope_rules: Vec<PromptScopeRule>,
     },
 }
 
@@ -157,6 +161,20 @@ const UNATTENDED_REASON: &str =
     "no one can answer a permission prompt in this session, so this call needs an allow rule";
 const RULE_NOT_SAVED: &str = "your answer holds for this session only";
 const PLUGIN_DENIED_REASON: &str = "denied by a plugin answering the prompt";
+
+fn rule_origin_label(origin: &str, rule: &PermissionRule) -> String {
+    match &rule.scope {
+        Some(scope) => format!("{origin}:{}:{scope}", rule.tool),
+        None => format!("{origin}:{}", rule.tool),
+    }
+}
+
+fn generalized_allow_rule(tool: &ToolKey, scope: &str) -> Option<String> {
+    let generalized = generalized_scopes(tool, &[scope.to_owned()])
+        .into_iter()
+        .next()?;
+    (generalized != scope).then_some(generalized)
+}
 
 fn deny_rule_reason(origin: &str, rule: &PermissionRule) -> String {
     match &rule.scope {
@@ -375,6 +393,7 @@ impl PluginRuleStore {
 
 pub struct PermissionManager {
     session_rules: Mutex<Vec<PermissionRule>>,
+    revision: AtomicU64,
     config_rules: Vec<PermissionRule>,
     builtin_rules: Vec<PermissionRule>,
     yolo: AtomicBool,
@@ -431,6 +450,7 @@ impl PermissionManager {
         Self {
             builtin_rules,
             session_rules: Mutex::new(Vec::new()),
+            revision: AtomicU64::new(0),
             config_rules,
             yolo: AtomicBool::new(config.yolo),
             yolo_explicit: AtomicBool::new(false),
@@ -452,6 +472,7 @@ impl PermissionManager {
     pub fn fork(&self) -> Self {
         Self {
             session_rules: Mutex::new(Vec::new()),
+            revision: AtomicU64::new(0),
             config_rules: self.config_rules.clone(),
             builtin_rules: self.builtin_rules.clone(),
             yolo: AtomicBool::new(self.is_yolo()),
@@ -527,16 +548,20 @@ impl PermissionManager {
         // Any matching deny wins, however broadly it was aimed. Only approvals
         // are ranked by how squarely they name the tool, and only plan mode
         // reads that rank.
-        let mut unclaimed_scopes: Vec<&str> = if force_prompt {
-            Vec::new()
-        } else {
-            Vec::with_capacity(scopes.len())
-        };
+        struct ScopeTrace<'a> {
+            scope: &'a str,
+            matched_rule: Option<String>,
+            held_rule: Option<String>,
+            allowed: bool,
+        }
+        let mut traces = Vec::with_capacity(scopes.len());
 
         let deny_only = deny_scopes.iter().map(|scope| (scope, true));
         let asked = scopes.iter().map(|scope| (scope, false));
         for (scope, only_denies) in deny_only.chain(asked) {
             let mut has_allow = false;
+            let mut matched_rule = None;
+            let mut held_rule = None;
             for (origin, r) in session
                 .iter()
                 .map(|r| (ORIGIN_SESSION, r))
@@ -563,28 +588,39 @@ impl PermissionManager {
                     // Only the builtin allow stops short of Maki's config. A
                     // rule the user wrote or said yes to still covers it.
                     Effect::Allow => {
-                        has_allow |= gate.accepts(approval)
+                        let accepted = gate.accepts(approval)
                             && !(origin == ORIGIN_BUILTIN
                                 && is_file_write(tool)
-                                && writes_maki_config(scope))
+                                && writes_maki_config(scope));
+                        let reference = rule_origin_label(origin, r);
+                        if accepted {
+                            has_allow = true;
+                            matched_rule.get_or_insert(reference);
+                        } else {
+                            held_rule.get_or_insert(reference);
+                        }
                     }
                 }
             }
-
-            // force_prompt: all scopes will be prompted anyway
-            if !has_allow && !force_prompt && !only_denies {
-                unclaimed_scopes.push(scope);
+            if only_denies {
+                continue;
             }
+            traces.push(ScopeTrace {
+                scope,
+                matched_rule,
+                held_rule,
+                allowed: has_allow,
+            });
         }
 
         if self.yolo.load(Ordering::Relaxed) && gate.accepts(Approval::Standing) {
             return PermissionCheck::Allowed;
         }
 
-        let pending: Vec<&str> = if force_prompt {
-            scopes.to_vec()
+        let pending: Vec<&ScopeTrace<'_>> = if force_prompt {
+            traces.iter().collect()
         } else {
-            unclaimed_scopes
+            traces.iter().filter(|trace| !trace.allowed).collect()
         };
 
         if pending.is_empty() {
@@ -600,7 +636,9 @@ impl PermissionManager {
             let is_plan_write = plan_path.is_some_and(|pp| {
                 is_file_write(tool) && {
                     let plan = normalize_scope_prefix(pp);
-                    pending.iter().all(|s| normalize_scope_prefix(s) == plan)
+                    pending
+                        .iter()
+                        .all(|trace| normalize_scope_prefix(trace.scope) == plan)
                 }
             });
             if is_plan_write {
@@ -632,12 +670,75 @@ impl PermissionManager {
                 })
             }
             DefaultEffect::Allow if gate.accepts(Approval::Standing) => PermissionCheck::Allowed,
-            DefaultEffect::Allow | DefaultEffect::Prompt => PermissionCheck::NeedsPrompt {
-                tool: tool.clone(),
-                scopes: pending.into_iter().map(|s| s.to_string()).collect(),
-                force_prompt,
-            },
+            DefaultEffect::Allow | DefaultEffect::Prompt => {
+                let default_held = eff == DefaultEffect::Allow;
+                let mut causes = Vec::with_capacity(pending.len());
+                let mut scope_rules = Vec::with_capacity(pending.len());
+                let mut prompt_scopes = Vec::with_capacity(pending.len());
+                for trace in pending {
+                    let kind = self.prompt_cause_kind(
+                        tool,
+                        trace.scope,
+                        trace.held_rule.as_deref(),
+                        force_prompt,
+                        default_held,
+                    );
+                    let cause = match trace.held_rule.as_deref() {
+                        Some(rule) => {
+                            PromptCause::at_scope(kind, trace.scope).with_detail(rule.to_owned())
+                        }
+                        None if default_held && kind == PromptCauseKind::RuleHeldOrEscaped => {
+                            PromptCause::at_scope(kind, trace.scope)
+                                .with_detail("default approval held")
+                        }
+                        None => PromptCause::at_scope(kind, trace.scope),
+                    };
+                    prompt_scopes.push(trace.scope.to_owned());
+                    causes.push(cause.clone());
+                    scope_rules.push(PromptScopeRule {
+                        scope: trace.scope.to_owned(),
+                        rule: generalized_allow_rule(tool, trace.scope),
+                        matched_rule: trace.matched_rule.clone(),
+                        held_rule: trace.held_rule.clone(),
+                        cause: Some(cause),
+                    });
+                }
+                PermissionCheck::NeedsPrompt {
+                    tool: tool.clone(),
+                    scopes: prompt_scopes,
+                    force_prompt,
+                    causes,
+                    scope_rules,
+                }
+            }
         }
+    }
+
+    fn prompt_cause_kind(
+        &self,
+        tool: &ToolKey,
+        scope: &str,
+        held_rule: Option<&str>,
+        force_prompt: bool,
+        default_held: bool,
+    ) -> PromptCauseKind {
+        if held_rule.is_some() || default_held {
+            return PromptCauseKind::RuleHeldOrEscaped;
+        }
+        if is_file_write(tool) && self.scope_outside_cwd(scope) {
+            return PromptCauseKind::OutsideCwd;
+        }
+        if force_prompt {
+            return PromptCauseKind::ForcedOrComplexConstruct;
+        }
+        PromptCauseKind::NoMatchingAllowRule
+    }
+
+    fn scope_outside_cwd(&self, scope: &str) -> bool {
+        let landing = normalize_scope_prefix(scope);
+        let cwd = normalize_scope_prefix(&self.cwd);
+        !landing.starts_with(&cwd)
+            && physical_boundary_check(&self.cwd, Path::new(scope)) == Some(false)
     }
 
     pub fn check(&self, tool: &ToolKey, scope: &str, plan_path: Option<&Path>) -> PermissionCheck {
@@ -661,6 +762,7 @@ impl PermissionManager {
             .any(|r| r.tool == rule.tool && r.scope == rule.scope && r.effect == rule.effect);
         if !exists {
             rules.push(rule);
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -669,6 +771,7 @@ impl PermissionManager {
     pub fn toggle_yolo(&self) -> bool {
         let enabled = !self.yolo.fetch_xor(true, Ordering::Relaxed);
         self.yolo_explicit.store(true, Ordering::Relaxed);
+        self.revision.fetch_add(1, Ordering::Release);
         enabled
     }
 
@@ -680,6 +783,7 @@ impl PermissionManager {
             .store(stored.unwrap_or(self.seed_yolo), Ordering::Relaxed);
         self.yolo_explicit
             .store(stored.is_some(), Ordering::Relaxed);
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn is_yolo(&self) -> bool {
@@ -724,11 +828,20 @@ impl PermissionManager {
         let mut rules = self.session_rules();
         let before = rules.len();
         rules.retain(|r| !answers(r));
-        rules.len() != before
+        let changed = rules.len() != before;
+        if changed {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        changed
     }
 
     pub fn load_session_rules(&self, rules: Vec<PermissionRule>) {
         *self.session_rules() = rules;
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn project_config(&self) -> &ProjectConfig {
@@ -836,10 +949,27 @@ impl PermissionManager {
         match self.check_inner(tool, scopes, deny_scopes, true, plan_path, None) {
             PermissionCheck::Denied(reason) => PermissionCheck::Denied(reason),
             PermissionCheck::Allowed | PermissionCheck::NeedsPrompt { .. } => {
+                let causes: Vec<PromptCause> = scopes
+                    .iter()
+                    .map(|scope| PromptCause::at_scope(PromptCauseKind::PluginEscalation, *scope))
+                    .collect();
+                let scope_rules = scopes
+                    .iter()
+                    .zip(causes.iter())
+                    .map(|(scope, cause)| PromptScopeRule {
+                        scope: (*scope).to_owned(),
+                        rule: generalized_allow_rule(tool, scope),
+                        matched_rule: None,
+                        held_rule: None,
+                        cause: Some(cause.clone()),
+                    })
+                    .collect();
                 PermissionCheck::NeedsPrompt {
                     tool: tool.clone(),
                     scopes: scopes.iter().map(|s| s.to_string()).collect(),
                     force_prompt: true,
+                    causes,
+                    scope_rules,
                 }
             }
         }
@@ -906,6 +1036,7 @@ impl PermissionManager {
                 tool,
                 scopes,
                 force_prompt,
+                ..
             } => (tool, scopes, force_prompt),
         };
 
@@ -948,20 +1079,37 @@ impl PermissionManager {
             return Err(abort(PROMPT_UNANSWERED_REASON));
         };
         let refs: Vec<&str> = ps.iter().map(|s| s.as_str()).collect();
-        let (t2, s2) = match check(&pt, &refs, force_prompt) {
+        let (t2, s2, causes, scope_rules) = match check(&pt, &refs, force_prompt) {
             PermissionCheck::Allowed => return allowed(by_rule()),
             PermissionCheck::Denied(reason) => {
                 return Err(deny(DECISION_SOURCE_RULE, reason, None, None));
             }
-            PermissionCheck::NeedsPrompt { tool, scopes, .. } => (tool, scopes),
+            PermissionCheck::NeedsPrompt {
+                tool,
+                scopes,
+                causes,
+                scope_rules,
+                ..
+            } => (tool, scopes, causes, scope_rules),
         };
 
+        let prompt_details = build_details(
+            &t2,
+            input,
+            &s2,
+            scope_rules,
+            causes,
+            ask,
+            session,
+            force_prompt,
+        );
         let _ = event_tx.send(AgentEvent::PermissionRequest {
             id: request_id.to_owned(),
             tool: t2.clone(),
             scopes: s2.clone(),
             reason: ask.map(str::to_owned),
             input: input.clone(),
+            prompt: prompt_details,
         });
         // Only the answer naming this ask may be applied. Anything else is a
         // leftover from a cancelled or reassigned ask, so it is dropped and the
@@ -1262,6 +1410,7 @@ fn write_rule_dir(scope: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::Envelope;
+    use crate::types::PermissionPromptDetails;
     use maki_config::project::{self, TrustMode};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -3168,5 +3317,261 @@ mod tests {
             "{err}"
         );
         assert!(err.contains(expected), "{err}");
+    }
+
+    fn needs_prompt(check: PermissionCheck) -> (Vec<PromptCause>, Vec<PromptScopeRule>) {
+        match check {
+            PermissionCheck::NeedsPrompt {
+                causes,
+                scope_rules,
+                ..
+            } => (causes, scope_rules),
+            PermissionCheck::Allowed => panic!("expected prompt, got allowed"),
+            PermissionCheck::Denied(reason) => panic!("expected prompt, got denied: {reason}"),
+        }
+    }
+
+    #[test]
+    fn prompt_causes_cover_every_class_and_fall_back_to_no_matching_rule() {
+        let (causes, rules) =
+            needs_prompt(default_mgr().check(&ToolKey::native(BASH_TOOL), "cargo test", None));
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].kind, PromptCauseKind::NoMatchingAllowRule);
+        assert_eq!(causes[0].scope.as_deref(), Some("cargo test"));
+        assert_eq!(rules[0].scope, "cargo test");
+        assert_eq!(rules[0].rule.as_deref(), Some("cargo *"));
+        assert!(rules[0].matched_rule.is_none());
+        assert!(rules[0].held_rule.is_none());
+
+        let (outside, rules) =
+            needs_prompt(default_mgr().check(&ToolKey::native("write"), "/etc/passwd", None));
+        assert_eq!(outside[0].kind, PromptCauseKind::OutsideCwd);
+        assert_eq!(outside[0].scope.as_deref(), Some("/etc/passwd"));
+        assert_eq!(rules[0].scope, "/etc/passwd");
+
+        let plan = Path::new(PLAN_FILE);
+        let mgr = mgr_with(
+            make_config(vec![PermissionRule {
+                tool: ToolKey::Wildcard,
+                scope: None,
+                effect: Effect::Allow,
+            }]),
+            PathBuf::from(TEST_CWD),
+        );
+        let (held, rules) = needs_prompt(mgr.check(&mcp_tool_key(), MCP_ARGS, Some(plan)));
+        assert_eq!(held[0].kind, PromptCauseKind::RuleHeldOrEscaped);
+        assert!(held[0].scope.is_some());
+        assert!(rules[0].held_rule.is_some());
+
+        let mgr = mgr_with(
+            PermissionsConfig {
+                default: DefaultEffect::Allow,
+                ..Default::default()
+            },
+            PathBuf::from(TEST_CWD),
+        );
+        let (held, _) = needs_prompt(mgr.check(&mcp_tool_key(), MCP_ARGS, Some(plan)));
+        assert_eq!(held[0].kind, PromptCauseKind::RuleHeldOrEscaped);
+        assert!(
+            held[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("default approval held")),
+            "{:?}",
+            held[0]
+        );
+
+        let (escalated, rules) =
+            needs_prompt(default_mgr().check_escalated(&mcp_tool_key(), &[MCP_ARGS], None));
+        assert_eq!(escalated[0].kind, PromptCauseKind::PluginEscalation);
+        assert_eq!(rules[0].scope, MCP_ARGS);
+
+        let mgr = mgr_with(make_config(vec![allow_rule("*")]), PathBuf::from(TEST_CWD));
+        let (forced, rules) = needs_prompt(mgr.check_multi(
+            &ToolKey::native(BASH_TOOL),
+            &["echo $(whoami)"],
+            true,
+            None,
+        ));
+        assert_eq!(forced[0].kind, PromptCauseKind::ForcedOrComplexConstruct);
+        assert!(
+            rules[0].matched_rule.is_some(),
+            "a forced prompt still exposes the matched rule"
+        );
+    }
+
+    #[test]
+    fn decisions_and_policy_order_are_unchanged_with_causes_present() {
+        let mgr = mgr_with(
+            make_config(vec![allow_rule("*"), deny_rule("rm *")]),
+            PathBuf::from(TEST_CWD),
+        );
+        assert!(matches!(
+            mgr.check_multi(&ToolKey::native(BASH_TOOL), &["rm -rf /"], true, None),
+            PermissionCheck::Denied(_)
+        ));
+
+        let yolo = mgr_with(
+            PermissionsConfig {
+                yolo: true,
+                ..Default::default()
+            },
+            PathBuf::from(TEST_CWD),
+        );
+        assert_eq!(
+            outcome(yolo.check(&ToolKey::native(BASH_TOOL), "cargo test", None)),
+            ALLOWED
+        );
+
+        let plan = Path::new(PLAN_FILE);
+        assert_eq!(
+            outcome(default_mgr().check(&ToolKey::native("write"), PLAN_FILE, Some(plan))),
+            ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_causes_preserve_rule_recording() {
+        let mgr = default_mgr();
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        let approve = async {
+            let Some(Envelope {
+                event: AgentEvent::PermissionRequest { id, prompt, .. },
+                ..
+            }) = events.recv().await
+            else {
+                panic!("expected a permission request");
+            };
+            assert_eq!(
+                prompt.primary_cause().map(|cause| cause.kind),
+                Some(PromptCauseKind::NoMatchingAllowRule)
+            );
+            answer_tx
+                .send(TaggedAnswer::new(id, PermissionAnswer::AllowSession).encode())
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            ask_bash(&mgr, "cargo test", TAGGED_REQUEST_ID, &event_tx, &answers),
+            approve,
+        );
+        result.unwrap();
+        assert_eq!(
+            outcome(mgr.check(&ToolKey::native(BASH_TOOL), "cargo test", None)),
+            ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_event_projects_the_shared_model_additively() {
+        let mgr = default_mgr();
+        let session = SessionRef::generate();
+        let input = serde_json::json!({
+            "command": "cargo test",
+            "description": "run tests",
+        });
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        let approve = async {
+            let Some(Envelope { event, .. }) = events.recv().await else {
+                panic!("expected a permission request");
+            };
+            let AgentEvent::PermissionRequest {
+                id,
+                tool,
+                scopes,
+                reason,
+                input,
+                prompt,
+            } = &event
+            else {
+                panic!("expected a permission request");
+            };
+            assert_eq!(id, TAGGED_REQUEST_ID);
+            assert_eq!(*tool, ToolKey::native(BASH_TOOL));
+            assert_eq!(scopes, &["cargo test"]);
+            assert!(reason.is_none());
+            assert_eq!(
+                input,
+                &serde_json::json!({"command": "cargo test", "description": "run tests"})
+            );
+            assert_eq!(
+                prompt.primary_cause().map(|cause| cause.kind),
+                Some(PromptCauseKind::NoMatchingAllowRule)
+            );
+            assert_eq!(prompt.allow_scopes, ["cargo *"]);
+            assert_eq!(prompt.scope_rules[0].scope, "cargo test");
+            assert_eq!(prompt.facts.description.as_deref(), Some("run tests"));
+            assert_eq!(
+                prompt.bash.as_ref().expect("bash analysis").steps,
+                ["cargo test"]
+            );
+            assert_eq!(
+                prompt
+                    .display
+                    .as_ref()
+                    .and_then(|d| d.description.as_deref()),
+                Some("run tests")
+            );
+            assert_eq!(prompt.session_id, session.as_str());
+
+            let value = serde_json::to_value(&event).unwrap();
+            assert_eq!(value["type"], "permission_request");
+            assert_eq!(value["id"], TAGGED_REQUEST_ID);
+            assert_eq!(value["tool"], "bash");
+            assert!(value.get("prompt").is_none(), "model fields are flattened");
+            assert_eq!(value["cause"]["kind"], "no_matching_allow_rule");
+            assert_eq!(value["session_id"], session.as_str());
+
+            answer_tx
+                .send(TaggedAnswer::new(id.clone(), PermissionAnswer::AllowOnce).encode())
+                .unwrap();
+        };
+        let tool = ToolKey::native(BASH_TOOL);
+        let scopes = PermissionScopes::single("cargo test".to_owned());
+        let cancel = CancelToken::none();
+        let (result, ()) = tokio::join!(
+            mgr.enforce(
+                &tool,
+                &scopes,
+                &input,
+                Some(&session),
+                &event_tx,
+                Some(&answers),
+                TAGGED_REQUEST_ID,
+                &cancel,
+                None,
+                None,
+                None,
+            ),
+            approve,
+        );
+        result.unwrap();
+    }
+
+    #[test]
+    fn prompt_details_decode_old_and_empty_events_with_defaults() {
+        let empty: PermissionPromptDetails = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty.allow_scopes.is_empty());
+        assert!(empty.cause.is_none());
+        assert!(empty.causes.is_empty());
+        assert!(empty.bash.is_none());
+        assert!(empty.display.is_none());
+        assert!(empty.facts.paths.is_empty());
+        assert_eq!(empty.queue_depth, 0);
+        assert!(!empty.project_trusted);
+
+        let old: PermissionPromptDetails = serde_json::from_value(serde_json::json!({
+            "allow_scopes": ["cargo *"],
+            "session_id": "sess",
+        }))
+        .unwrap();
+        assert_eq!(old.allow_scopes, ["cargo *"]);
+        assert_eq!(old.session_id, "sess");
+        assert!(old.scope_rules.is_empty());
     }
 }

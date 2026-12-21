@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolDoneEvent};
+use maki_agent::{AgentEvent, Envelope, PermissionPromptModel, SubagentInfo, ToolDoneEvent};
 use maki_providers::{TokenUsage, add_cost};
 use maki_storage::sessions::StoredTokenUsage;
 
@@ -389,23 +389,18 @@ impl App {
                 scopes,
                 reason,
                 input,
+                prompt,
             } => {
                 let project_answers =
                     ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
                 let task_id = self.chats[chat_idx].task_id().map(|id| id.to_string());
                 let session_id = self.state.session.id.to_string();
+                let mut model = PermissionPromptModel::new(id, tool, input, scopes, reason, prompt);
+                model.details.session_id = session_id;
+                model.details.task_id = task_id;
+                model.details.subagent_id = subagent_id;
                 self.open_prompt(|app| {
-                    app.permission_prompt.push(
-                        id,
-                        tool,
-                        input,
-                        scopes,
-                        subagent_id,
-                        task_id,
-                        session_id,
-                        project_answers,
-                        reason,
-                    );
+                    app.permission_prompt.push_model(model, project_answers);
                 });
             }
             AgentEvent::AuthRequired => self.park_for_auth(chat_idx),

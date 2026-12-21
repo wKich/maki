@@ -2125,6 +2125,7 @@ mod tests {
             scopes: vec![PUMP_CWD.to_owned()],
             reason: None,
             input: serde_json::Value::Null,
+            prompt: Default::default(),
         }
     }
 
@@ -2665,6 +2666,7 @@ mod tests {
                     scopes: vec![PUMP_CWD.to_owned()],
                     reason: reason.map(str::to_owned),
                     input: serde_json::Value::Null,
+                    prompt: Default::default(),
                 })
                 .unwrap();
         })

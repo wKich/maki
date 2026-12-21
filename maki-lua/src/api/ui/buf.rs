@@ -8,7 +8,7 @@ use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 
 use super::{blit, segment_color_to_lua};
 use crate::api::util::convert::TableExt;
-use crate::runtime::{TaskHandle, lock_cell};
+use crate::runtime::{TaskHandle, lock_cell, view_scope_inert};
 
 /// `live_buf` tracks the first buffer a handler creates, the one
 /// that gets streamed to the UI during execution.
@@ -276,6 +276,8 @@ fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<Table> {
 ///   `lines`, `set_lines`). Must not yield.
 ///
 /// Calling `on()` again for the same event replaces the previous handler.
+/// Inside a `ui.permission_prompt` view, `on()` is inert and logs a warning,
+/// because temporary view buffers cannot hand handlers to the host.
 ///
 /// @param event string Event name: "click" or "change".
 /// @param callback function Handler function. For "click", receives a click-event table. For "change", receives no arguments.
@@ -286,6 +288,9 @@ fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<Table> {
 /// end)
 #[lua_fn]
 fn on(lua: &Lua, this: &BufHandle, event: String, callback: Function) -> LuaResult<()> {
+    if view_scope_inert(lua, "buf:on") {
+        return Ok(());
+    }
     match event.as_str() {
         "click" => {
             this.set_click(callback);

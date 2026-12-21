@@ -671,8 +671,8 @@ layer needs the same permissions as a `tool.<name>.input` layer, see the
 ### Permission prompt body
 
 `ui.permission_prompt` formats only the body of the TUI permission prompt.
-The default is the built-in body: the requested scopes and allow scopes. A
-layer takes `function(prev, req, ctx)` and returns a `Buf` or
+The default is the host-highlighted built-in body: the requested scopes and
+allow scopes. A layer takes `function(prev, req, ctx)` and returns a `Buf` or
 `{ body = Buf }` to replace the body, or nothing or `prev(req, ctx)` to
 defer:
 
@@ -688,17 +688,78 @@ maki.api.set_slot("ui.permission_prompt", function(prev, req, ctx)
 end)
 ```
 
-`req` is read-only and carries `tool`, `tool_id`, `reason`, `subagent_id`,
-`task_id`, `session_id`, `queued`, `project_answers`, `project_trusted` and
-`redacted`. With `session_read` it also carries `input`, `scopes` and
-`allow_scopes`. Without `session_read` those content fields are withheld,
-`redacted` is `true`, and maki warns once for that plugin.
+When no plugin layers `ui.permission_prompt`, the host draws the built-in body
+directly. It does not build a view request, pre-highlight anything or call Lua.
 
-`ctx` carries `width` (body columns), `available_rows`, `expanded` and
-`reason`, one of `"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`.
-The callback runs synchronously on the Lua thread and must not await. It has
-500 ms to answer. A throw, invalid return, timeout or yielded call falls back
-to the built-in body for that request.
+`req` is read-only. Structural fields are available to every layer: `tool`,
+`tool_id`, `subagent_id`, `task_id`, `session_id`, `queued`,
+`project_answers`, `project_trusted`, `request_revision`, `layer_revision`,
+`permission_revision`, `redacted`, `cause` and `causes`. A cause is
+`{ kind }`, one of `"no_matching_allow_rule"`, `"outside_cwd"`,
+`"rule_held_or_escaped"`, `"plugin_escalation"` or
+`"forced_or_complex_construct"`. The cause comes from the permission check
+that actually ran and never changes a decision or a recorded rule. `reason`
+appears when its text is not content, or for layers with `session_read`.
+
+With `session_read`, `req` also carries the content fields: `input`, `scopes`,
+`allow_scopes`, `scope_rules`, normalized tool `facts` (`description`,
+`workdir`, `timeout`, `background`, `paths`, `ranges`, `diffs`), structured
+`bash` analysis (`steps`, `pipelines`, `redirects`, `heredocs`, `complex`,
+`forced`), display-only `display` metadata (`description`, `workdir`,
+`timeout`, `background`, `effective_command`, `rewritten`, `metadata`),
+`preview` (`lines`, `language`, `highlighted`), `highlight`
+(`theme_generation`, `lines`), and each cause's `scope` and `detail`. Without
+`session_read` every content field is withheld, `redacted` is `true`, and maki
+warns once for that plugin. A layer set under a ceiling that lacks
+`session_read` stays redacted even when the plugin's own grants include it.
+The normalized facts and bash analysis are built once outside the TUI, so
+layers and the built-in body read the same model.
+
+Redaction is per layer and attenuates inward. An inner layer and the default
+`prev` run under the intersection of their own grants and ceiling with every
+outer layer's effective grants. An unprivileged outer layer that wraps a
+privileged inner layer never receives content through `prev`. A privileged
+outer layer still sees its own request content, while a body returned through
+`prev` remains limited by the grants of the layers that produced it. A fully
+privileged chain receives the full highlighted default.
+
+`ctx` carries `width` (body columns), `available_rows`, `expanded`,
+`reason` (`"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`) and
+`theme_generation`. There is no layer presence flag. A theme change advances
+the generation, refreshes the highlight cache and sends a new request with the
+`"theme"` reason.
+
+A layer may create a `Buf` with `maki.ui.buf()` with or without
+`scratch = true`. Inside a view every created buffer is temporary: a
+non-scratch buffer does not claim the live tool output slot, and the host
+snapshots the returned body at the reply boundary, so later mutations do not
+change the display. Click and change handlers registered with `buf:on` stay on
+the temporary buffer. Host commands called from the view, including UI
+actions, keymap and tool changes, window changes and input edits, are ignored
+or rejected with a log. Temporary buffers and their tracked handlers are
+released when the request scope ends.
+
+The host pre-highlights the default body with the shared highlight block cache
+and current theme generation. A synchronous layer receives prepared highlight
+data and never calls async `maki.ui.highlight`. A default body over the host
+budget of 64 KiB or 512 lines falls back to plain snapshots.
+
+The callback runs synchronously on the Lua thread and must not await. The
+chain shares one 500 ms deadline. A throw, invalid return (a non-`Buf`, a
+table without a `body`, or a function), a yielding call or deadline expiry
+falls back to the built-in body for that request. Each failure is logged with
+the slot, plugin, error, request id, generation, layout reason, width and rows.
+When the shared deadline abandons the chain, the log names the active layer.
+Repeated failures are logged for every failed generation and do not disable
+the layer for later requests. The prompt stays open and answerable.
+
+Requests are coalesced once per frame. While a reply is in flight the prompt
+keeps the built-in body or the last valid body for the same request. Scroll
+and repaint do not run Lua. Replies are dropped when the request, queue depth,
+project answer or trust state, layer or permission revision, width, rows,
+expansion or theme generation changed. Downgrading to no layers clears any
+custom body, and advancing the queue resets scroll, expansion and the previous
+custom body.
 
 Custom bodies render only inside the host-owned viewport. Header, notices,
 answer hints, scroll and expand keys, answer keys, confirmations, deny

@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::ops::AddAssign;
 use std::slice;
@@ -762,8 +763,254 @@ impl RunOrigin {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCauseKind {
+    #[default]
+    NoMatchingAllowRule,
+    OutsideCwd,
+    RuleHeldOrEscaped,
+    PluginEscalation,
+    ForcedOrComplexConstruct,
+}
+
+impl PromptCauseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMatchingAllowRule => "no_matching_allow_rule",
+            Self::OutsideCwd => "outside_cwd",
+            Self::RuleHeldOrEscaped => "rule_held_or_escaped",
+            Self::PluginEscalation => "plugin_escalation",
+            Self::ForcedOrComplexConstruct => "forced_or_complex_construct",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptCause {
+    #[serde(default)]
+    pub kind: PromptCauseKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl PromptCause {
+    pub fn new(kind: PromptCauseKind) -> Self {
+        Self {
+            kind,
+            scope: None,
+            detail: None,
+        }
+    }
+
+    pub fn at_scope(kind: PromptCauseKind, scope: impl Into<String>) -> Self {
+        Self {
+            kind,
+            scope: Some(scope.into()),
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn redacted(&self) -> Self {
+        Self::new(self.kind)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptScopeRule {
+    pub scope: String,
+    pub rule: Option<String>,
+    pub matched_rule: Option<String>,
+    pub held_rule: Option<String>,
+    pub cause: Option<PromptCause>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptRange {
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptDiffBlock {
+    pub old: String,
+    pub new: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptToolFacts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<PromptRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffs: Vec<PromptDiffBlock>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BashAnalysis {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heredocs: Vec<String>,
+    pub complex: bool,
+    pub forced: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptDisplay {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_command: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewritten: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl PromptDisplay {
+    pub fn is_empty(&self) -> bool {
+        self.description.is_none()
+            && self.workdir.is_none()
+            && self.timeout.is_none()
+            && self.background.is_none()
+            && self.effective_command.is_none()
+            && !self.rewritten
+            && self.metadata.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptPreview {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<SnapshotLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub highlighted: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptHighlight {
+    pub theme_generation: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<SnapshotLine>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PermissionPromptDetails {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_rules: Vec<PromptScopeRule>,
+    pub facts: PromptToolFacts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash: Option<BashAnalysis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<PromptCause>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<PromptCause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<PromptDisplay>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
+    pub queue_depth: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_answers: Option<String>,
+    pub project_trusted: bool,
+    pub request_revision: u64,
+    pub reason_is_content: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PromptPreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<PromptHighlight>,
+}
+
+impl PermissionPromptDetails {
+    pub fn primary_cause(&self) -> Option<&PromptCause> {
+        self.cause.as_ref().or_else(|| self.causes.first())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PermissionPromptModel {
+    pub id: String,
+    pub tool: ToolKey,
+    pub input: serde_json::Value,
+    pub scopes: Vec<String>,
+    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub details: PermissionPromptDetails,
+}
+
+impl PermissionPromptModel {
+    pub fn new(
+        id: String,
+        tool: ToolKey,
+        input: serde_json::Value,
+        scopes: Vec<String>,
+        reason: Option<String>,
+        details: PermissionPromptDetails,
+    ) -> Self {
+        Self {
+            id,
+            tool,
+            input,
+            scopes,
+            reason,
+            details,
+        }
+    }
+
+    pub fn primary_cause(&self) -> Option<&PromptCause> {
+        self.details.primary_cause()
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum AgentEvent {
     /// The first event of every run, before anything can fail, so each run
     /// opens with its origin and ends with exactly one `Done` or `Error`.
@@ -866,6 +1113,9 @@ pub enum AgentEvent {
         /// The tool input the call is asking about, for the TUI prompt view.
         #[serde(default)]
         input: serde_json::Value,
+        /// The shared normalized prompt model, flattened so its fields stay additive.
+        #[serde(flatten, default)]
+        prompt: PermissionPromptDetails,
     },
     /// A `permission.prompt` layer allowed a call that would have prompted.
     /// The prompt is where the user learns what the agent is about to do, so
@@ -1182,7 +1432,7 @@ impl BufferSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotLine {
     pub spans: Vec<SnapshotSpan>,
 }

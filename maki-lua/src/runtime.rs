@@ -28,8 +28,10 @@ use maki_agent::tools::{
     ToolSource,
 };
 use maki_agent::{
-    AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox, SharedBuf,
-    SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker, receipt_tag,
+    AgentSeed, BashAnalysis, BufferSnapshot, CallScope, Cutter, PromptCause, PromptDisplay,
+    PromptHighlight, PromptPreview, PromptScopeRule, PromptToolFacts, SessionEndReason,
+    SessionMailbox, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker,
+    receipt_tag,
 };
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
 use mlua::{Function, Lua, MaybeSend, MultiValue, RegistryKey, Table, Value as LuaValue, ffi};
@@ -69,8 +71,8 @@ use crate::api::plan::{
 };
 use crate::api::slot::{
     ChainPolicy, LayerCost, LayeredTools, Observer, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
-    PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_sync_with,
-    run_host_chain_with,
+    PLAN_FORM_SLOT, SlotLayer, SlotStore, SyncChainObserver, layer_plugins, run_host_chain,
+    run_host_chain_sync_with, run_host_chain_with,
 };
 use crate::api::tool::{
     DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply,
@@ -80,7 +82,7 @@ use crate::api::transcript::{
     TranscriptCtx, TranscriptLayoutReply, TranscriptRow, TranscriptViewReader, TranscriptViewStore,
     TranscriptViewWriter, clear_plugin_views, run_layout,
 };
-use crate::api::ui::buf::{BufHandle, BufferStore, buf_from_reply};
+use crate::api::ui::buf::{BufHandle, BufferStore, buf_from_reply, line_to_lua};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
 use crate::api::ui::{HintStore, WinStore, clear_session_hints, publish_hint_snapshot};
 use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
@@ -96,9 +98,6 @@ use crate::api::{Owner, create_maki_global};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind, MovedEnd};
 use crate::compact::{CompactRun, CompactState, run_compact};
 use crate::docs_render;
-use crate::permission_view::{
-    PERMISSION_PROMPT_VIEW_SLOT, PermissionPromptBody, PermissionPromptViewRequest,
-};
 use crate::error::PluginError;
 use crate::hook::AGENT_SLOT_COST;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
@@ -106,6 +105,9 @@ use crate::key_lint::KeyLint;
 use crate::language::{self, PackProvider, Provider};
 use crate::loader::{BundledPlugin, EventHandle, bundled_plugin, lib_plugin};
 use crate::pack::Interaction;
+use crate::permission_view::{
+    PERMISSION_PROMPT_VIEW_SLOT, PermissionPromptBody, PermissionPromptViewRequest,
+};
 use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
     load_plugin_permissions,
@@ -454,6 +456,7 @@ pub enum MoveOutcome {
 
 /// Load/clear drain in-flight tools first so we never mutate a
 /// plugin environment while a tool call is still running.
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
@@ -882,6 +885,9 @@ pub(crate) struct TaskCell {
     lane: Lane,
     /// Highlight waits in flight, see [`HighlightWait`].
     highlight_waits: usize,
+    /// True for the synchronous permission prompt view task: buffers are
+    /// temporary, live slots are not claimed, and host commands are inert.
+    view_scope: bool,
 }
 
 /// What a task passes down to the `maki.async.run` tasks it queues. It travels
@@ -945,6 +951,7 @@ impl TaskCell {
             detached: false,
             lane: Lane::Foreground,
             highlight_waits: 0,
+            view_scope: false,
         }
     }
 
@@ -2566,6 +2573,22 @@ async fn run_awaited<F: Future>(
     .await
 }
 
+/// `run_awaited` for the synchronous permission prompt view, whose buffers are
+/// temporary and whose host command APIs are inert.
+async fn run_view_awaited<F: Future>(
+    lua: &Lua,
+    gate: &Rc<InflightGate>,
+    cancel: CancelToken,
+    deadline: Instant,
+    fut: F,
+) -> Result<F::Output, &'static str> {
+    covered(
+        Some(GateGuard::hold_only(gate)),
+        run_abandonable_in(lua, cancel, Some(deadline), fut, true),
+    )
+    .await
+}
+
 /// [`run_awaited`] without the drain hold, for code a reload must not wait
 /// on, yet that still ends with its caller's cancel and deadline.
 pub(crate) async fn run_abandonable<F: Future>(
@@ -2574,7 +2597,18 @@ pub(crate) async fn run_abandonable<F: Future>(
     deadline: Option<Instant>,
     fut: F,
 ) -> Result<F::Output, &'static str> {
+    run_abandonable_in(lua, cancel, deadline, fut, false).await
+}
+
+async fn run_abandonable_in<F: Future>(
+    lua: &Lua,
+    cancel: CancelToken,
+    deadline: Option<Instant>,
+    fut: F,
+    view_scope: bool,
+) -> Result<F::Output, &'static str> {
     let scope = TaskScope::new(lua, TaskCell::new(cancel, deadline, None));
+    lock_cell(scope.handle()).view_scope = view_scope;
     let handle = Arc::clone(scope.handle());
     until_abandoned(run_scoped(lua, scope, fut), &handle).await
 }
@@ -2806,6 +2840,33 @@ impl<F: Future> Future for ScopedFuture<F> {
         lock_cell(this.handle).end_slice(outer_slice);
         result
     }
+}
+
+pub(crate) const VIEW_COMMAND_ERR: &str =
+    "host commands are not available inside the permission prompt view";
+
+pub(crate) fn view_scope_inert(lua: &Lua, api: &str) -> bool {
+    if !in_view_scope(lua) {
+        return false;
+    }
+    tracing::warn!(
+        slot = PERMISSION_PROMPT_VIEW_SLOT,
+        api,
+        "host command ignored inside permission prompt view"
+    );
+    true
+}
+
+pub(crate) fn reject_view_command(lua: &Lua, api: &str) -> mlua::Result<()> {
+    if view_scope_inert(lua, api) {
+        return Err(mlua::Error::runtime(format!("{api}: {VIEW_COMMAND_ERR}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn in_view_scope(lua: &Lua) -> bool {
+    lua.app_data_ref::<TaskHandle>()
+        .is_some_and(|handle| lock_cell(&handle).view_scope)
 }
 
 pub(crate) fn active_task(lua: &Lua) -> TaskHandle {
@@ -4565,6 +4626,9 @@ impl LuaRuntime {
                 permissions,
             },
         );
+        if let Some(store) = self.lua.app_data_ref::<SlotStore>() {
+            store.touch_permissions();
+        }
         if package {
             with_packs(&self.lua, |packs| packs.active.insert(name.to_string()));
         }
@@ -4635,6 +4699,9 @@ impl LuaRuntime {
         // the loop that answered them cancelled along with the load.
         if let Some(mut store) = self.lua.app_data_mut::<WinStore>() {
             store.close_plugin(plugin);
+        }
+        if let Some(store) = self.lua.app_data_ref::<SlotStore>() {
+            store.touch_permissions();
         }
         drop(revision_guard);
     }
@@ -5627,6 +5694,158 @@ fn permission_view_redacted_warning(plugin: &str) -> String {
     )
 }
 
+fn snapshot_lines_to_lua(lua: &Lua, lines: &[SnapshotLine]) -> mlua::Result<Table> {
+    let out = lua.create_table_with_capacity(lines.len(), 0)?;
+    for (i, line) in lines.iter().enumerate() {
+        out.raw_set(i + 1, line_to_lua(lua, line)?)?;
+    }
+    Ok(out)
+}
+
+fn cause_to_lua(lua: &Lua, cause: &PromptCause, content: bool) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("kind", cause.kind.as_str())?;
+    if content {
+        if let Some(scope) = &cause.scope {
+            t.set("scope", scope.as_str())?;
+        }
+        if let Some(detail) = &cause.detail {
+            t.set("detail", detail.as_str())?;
+        }
+    }
+    Ok(t)
+}
+
+fn scope_rule_to_lua(lua: &Lua, rule: &PromptScopeRule) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("scope", rule.scope.as_str())?;
+    t.set("rule", rule.rule.as_deref())?;
+    t.set("matched_rule", rule.matched_rule.as_deref())?;
+    t.set("held_rule", rule.held_rule.as_deref())?;
+    if let Some(cause) = &rule.cause {
+        t.set("cause", cause_to_lua(lua, cause, true)?)?;
+    }
+    Ok(t)
+}
+
+fn facts_to_lua(lua: &Lua, facts: &PromptToolFacts) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    if let Some(description) = &facts.description {
+        t.set("description", description.as_str())?;
+    }
+    if let Some(workdir) = &facts.workdir {
+        t.set("workdir", workdir.as_str())?;
+    }
+    if let Some(timeout) = facts.timeout {
+        t.set("timeout", timeout)?;
+    }
+    if let Some(background) = facts.background {
+        t.set("background", background)?;
+    }
+    if !facts.paths.is_empty() {
+        t.set(
+            "paths",
+            lua.create_sequence_from(facts.paths.iter().map(String::as_str))?,
+        )?;
+    }
+    if !facts.ranges.is_empty() {
+        let ranges = lua.create_table_with_capacity(facts.ranges.len(), 0)?;
+        for (i, range) in facts.ranges.iter().enumerate() {
+            let r = lua.create_table()?;
+            r.set("start", range.start)?;
+            r.set("end", range.end)?;
+            ranges.raw_set(i + 1, r)?;
+        }
+        t.set("ranges", ranges)?;
+    }
+    if !facts.diffs.is_empty() {
+        let diffs = lua.create_table_with_capacity(facts.diffs.len(), 0)?;
+        for (i, diff) in facts.diffs.iter().enumerate() {
+            let d = lua.create_table()?;
+            d.set("old", diff.old.as_str())?;
+            d.set("new", diff.new.as_str())?;
+            if let Some(path) = &diff.path {
+                d.set("path", path.as_str())?;
+            }
+            diffs.raw_set(i + 1, d)?;
+        }
+        t.set("diffs", diffs)?;
+    }
+    Ok(t)
+}
+
+fn bash_to_lua(lua: &Lua, bash: &BashAnalysis) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set(
+        "steps",
+        lua.create_sequence_from(bash.steps.iter().map(String::as_str))?,
+    )?;
+    let pipelines = lua.create_table_with_capacity(bash.pipelines.len(), 0)?;
+    for (i, pipeline) in bash.pipelines.iter().enumerate() {
+        pipelines.raw_set(
+            i + 1,
+            lua.create_sequence_from(pipeline.iter().map(String::as_str))?,
+        )?;
+    }
+    t.set("pipelines", pipelines)?;
+    t.set(
+        "redirects",
+        lua.create_sequence_from(bash.redirects.iter().map(String::as_str))?,
+    )?;
+    t.set(
+        "heredocs",
+        lua.create_sequence_from(bash.heredocs.iter().map(String::as_str))?,
+    )?;
+    t.set("complex", bash.complex)?;
+    t.set("forced", bash.forced)?;
+    Ok(t)
+}
+
+fn display_to_lua(lua: &Lua, display: &PromptDisplay) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    if let Some(description) = &display.description {
+        t.set("description", description.as_str())?;
+    }
+    if let Some(workdir) = &display.workdir {
+        t.set("workdir", workdir.as_str())?;
+    }
+    if let Some(timeout) = display.timeout {
+        t.set("timeout", timeout)?;
+    }
+    if let Some(background) = display.background {
+        t.set("background", background)?;
+    }
+    if let Some(command) = &display.effective_command {
+        t.set("effective_command", command.as_str())?;
+    }
+    t.set("rewritten", display.rewritten)?;
+    if !display.metadata.is_empty() {
+        let metadata = lua.create_table()?;
+        for (key, value) in &display.metadata {
+            metadata.set(key.as_str(), value.as_str())?;
+        }
+        t.set("metadata", metadata)?;
+    }
+    Ok(t)
+}
+
+fn preview_to_lua(lua: &Lua, preview: &PromptPreview) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("lines", snapshot_lines_to_lua(lua, &preview.lines)?)?;
+    if let Some(language) = &preview.language {
+        t.set("language", language.as_str())?;
+    }
+    t.set("highlighted", preview.highlighted)?;
+    Ok(t)
+}
+
+fn highlight_to_lua(lua: &Lua, highlight: &PromptHighlight) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("theme_generation", highlight.theme_generation)?;
+    t.set("lines", snapshot_lines_to_lua(lua, &highlight.lines)?)?;
+    Ok(t)
+}
+
 fn permission_view_request_table(
     lua: &Lua,
     req: &PermissionPromptViewRequest,
@@ -5635,14 +5854,29 @@ fn permission_view_request_table(
     let t = lua.create_table()?;
     t.set("tool", req.tool.as_str())?;
     t.set("tool_id", req.tool_id.as_str())?;
-    t.set("reason", req.reason.as_deref())?;
+    if content || !req.reason_is_content {
+        t.set("reason", req.reason.as_deref())?;
+    }
     t.set("subagent_id", req.subagent_id.as_deref())?;
     t.set("task_id", req.task_id.as_deref())?;
     t.set("session_id", req.session_id.as_str())?;
     t.set("queued", req.queued)?;
     t.set("project_answers", req.project_answers)?;
     t.set("project_trusted", req.project_trusted)?;
+    t.set("request_revision", req.request_revision)?;
+    t.set("layer_revision", req.layer_revision)?;
+    t.set("permission_revision", req.permission_revision)?;
     t.set("redacted", !content)?;
+    if let Some(cause) = &req.cause {
+        t.set("cause", cause_to_lua(lua, cause, content)?)?;
+    }
+    if !req.causes.is_empty() {
+        let causes = lua.create_table_with_capacity(req.causes.len(), 0)?;
+        for (i, cause) in req.causes.iter().enumerate() {
+            causes.raw_set(i + 1, cause_to_lua(lua, cause, content)?)?;
+        }
+        t.set("causes", causes)?;
+    }
     if content {
         t.set("input", json_to_lua(lua, &req.input)?)?;
         t.set(
@@ -5653,6 +5887,24 @@ fn permission_view_request_table(
             "allow_scopes",
             lua.create_sequence_from(req.allow_scopes.iter().map(String::as_str))?,
         )?;
+        let rules = lua.create_table_with_capacity(req.scope_rules.len(), 0)?;
+        for (i, rule) in req.scope_rules.iter().enumerate() {
+            rules.raw_set(i + 1, scope_rule_to_lua(lua, rule)?)?;
+        }
+        t.set("scope_rules", rules)?;
+        t.set("facts", facts_to_lua(lua, &req.facts)?)?;
+        if let Some(bash) = &req.bash {
+            t.set("bash", bash_to_lua(lua, bash)?)?;
+        }
+        if let Some(display) = &req.display {
+            t.set("display", display_to_lua(lua, display)?)?;
+        }
+        if let Some(preview) = &req.preview {
+            t.set("preview", preview_to_lua(lua, preview)?)?;
+        }
+        if let Some(highlight) = &req.highlight {
+            t.set("highlight", highlight_to_lua(lua, highlight)?)?;
+        }
     }
     Ok(t)
 }
@@ -5663,18 +5915,98 @@ fn permission_view_ctx_table(lua: &Lua, req: &PermissionPromptViewRequest) -> ml
     t.set("available_rows", req.available_rows)?;
     t.set("expanded", req.expanded)?;
     t.set("reason", req.layout_reason.as_str())?;
+    t.set("theme_generation", req.theme_generation)?;
     Ok(t)
 }
 
-fn permission_view_body(value: Option<LuaValue>) -> Option<Vec<SnapshotLine>> {
+fn redacted_builtin_lines(req: &PermissionPromptViewRequest) -> Vec<SnapshotLine> {
+    vec![
+        SnapshotLine::plain(format!("  tool  {}", req.tool)),
+        SnapshotLine::plain(format!("  request {}", req.tool_id)),
+    ]
+}
+
+struct PermissionViewObserver {
+    req: Arc<PermissionPromptViewRequest>,
+    active: Mutex<Vec<Arc<str>>>,
+    answer: Mutex<Option<Arc<str>>>,
+}
+
+impl PermissionViewObserver {
+    fn new(req: Arc<PermissionPromptViewRequest>) -> Self {
+        Self {
+            req,
+            active: Mutex::new(Vec::new()),
+            answer: Mutex::new(None),
+        }
+    }
+
+    fn active_plugin(&self) -> Option<Arc<str>> {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .cloned()
+    }
+
+    fn answer_plugin(&self) -> Option<Arc<str>> {
+        self.answer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl SyncChainObserver for PermissionViewObserver {
+    fn layer_entered(&self, layer: &SlotLayer) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&layer.plugin));
+    }
+
+    fn layer_left(&self, _layer: &SlotLayer) {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    }
+
+    fn layer_failed(&self, layer: &SlotLayer, error: &mlua::Error) {
+        tracing::warn!(
+            slot = PERMISSION_PROMPT_VIEW_SLOT,
+            plugin = %layer.plugin,
+            error = %strip_traceback(error),
+            request_id = %self.req.tool_id,
+            generation = self.req.generation,
+            layout_reason = self.req.layout_reason.as_str(),
+            width = self.req.width,
+            rows = self.req.available_rows,
+            "permission prompt view layer failed, keeping the built-in body"
+        );
+    }
+
+    fn layer_answered(&self, layer: &SlotLayer, _value: &MultiValue) {
+        *self.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&layer.plugin));
+    }
+}
+
+fn permission_view_body(
+    value: Option<LuaValue>,
+    producer: Option<Arc<str>>,
+    req: &PermissionPromptViewRequest,
+) -> Option<Vec<SnapshotLine>> {
     match value {
-        None | Some(LuaValue::Nil) | Some(LuaValue::Function(_)) => None,
+        None | Some(LuaValue::Nil) => None,
         Some(value) => match buf_from_reply(&value) {
             Some(buf) => Some(buf.read().as_ref().clone()),
             None => {
                 tracing::warn!(
                     slot = PERMISSION_PROMPT_VIEW_SLOT,
+                    plugin = producer.as_deref().unwrap_or(""),
                     returned = value.type_name(),
+                    request_id = %req.tool_id,
+                    generation = req.generation,
+                    layout_reason = req.layout_reason.as_str(),
+                    width = req.width,
+                    rows = req.available_rows,
                     "permission prompt view answered off contract, keeping the built-in body"
                 );
                 None
@@ -5694,82 +6026,133 @@ async fn permission_prompt_view(
 ) -> Option<PermissionPromptBody> {
     let generation = req.generation;
     let deadline = Instant::now() + PERMISSION_PROMPT_VIEW_DEADLINE;
-    let content: Arc<HashMap<Arc<str>, bool>> = Arc::new(
-        plugins
-            .borrow()
-            .iter()
-            .map(|(plugin, owner)| {
-                (
-                    Arc::clone(plugin),
-                    owner.permissions.is_allowed(Permission::SessionRead),
-                )
-            })
-            .collect(),
-    );
+    let plugin_content: HashMap<Arc<str>, bool> = plugins
+        .borrow()
+        .iter()
+        .map(|(plugin, owner)| {
+            (
+                Arc::clone(plugin),
+                owner.permissions.is_allowed(Permission::SessionRead),
+            )
+        })
+        .collect();
+    let layers: Vec<SlotLayer> = lua
+        .app_data_ref::<SlotStore>()
+        .and_then(|store| {
+            store
+                .slots
+                .get(PERMISSION_PROMPT_VIEW_SLOT)
+                .map(|entry| entry.layers.clone())
+        })
+        .unwrap_or_default();
+    let own: Vec<bool> = layers
+        .iter()
+        .map(|layer| {
+            plugin_content.get(&layer.plugin).copied().unwrap_or(false)
+                && layer
+                    .ceiling
+                    .as_ref()
+                    .is_none_or(|ceiling| ceiling.0.is_allowed(Permission::SessionRead))
+        })
+        .collect();
+    let all_permitted = own.iter().all(|permitted| *permitted);
+    let mut access: HashMap<usize, (bool, bool)> = HashMap::with_capacity(layers.len());
+    for (i, layer) in layers.iter().enumerate() {
+        let effective = own[i] && own[i + 1..].iter().all(|permitted| *permitted);
+        access.insert(layer.func.to_pointer() as usize, (own[i], effective));
+    }
     let req = Arc::new(req);
+    let observer = Arc::new(PermissionViewObserver::new(Arc::clone(&req)));
     let run = async {
-        let builtin = req.builtin_body.clone();
+        let builtin = if all_permitted {
+            req.builtin_body.clone()
+        } else {
+            redacted_builtin_lines(&req)
+        };
         let default = lua.create_function(move |lua, _: MultiValue| {
             let buf = Arc::new(SharedBuf::new());
             buf.set_lines(builtin.clone());
             lua.create_userdata(BufHandle::foreign(buf))
         })?;
-        let request = Arc::clone(&req);
-        let content = Arc::clone(&content);
+        let args_request = Arc::clone(&req);
+        let access = Arc::new(access);
         let args_for = move |lua: &Lua, layer: &SlotLayer| {
-            let permitted = content.get(&layer.plugin).copied().unwrap_or(false)
-                && layer
-                    .ceiling
-                    .as_ref()
-                    .is_none_or(|ceiling| ceiling.0.is_allowed(Permission::SessionRead));
-            if !permitted {
+            let (own, permitted) = access
+                .get(&(layer.func.to_pointer() as usize))
+                .copied()
+                .unwrap_or((false, false));
+            if !own {
                 let plugin = layer.plugin.clone();
                 warn_plugin_once(lua, &plugin, PERMISSION_PROMPT_VIEW_SLOT, || {
                     permission_view_redacted_warning(&plugin)
                 });
             }
-            let req_table = permission_view_request_table(lua, &request, permitted)?;
-            let ctx_table = permission_view_ctx_table(lua, &request)?;
+            let req_table = permission_view_request_table(lua, &args_request, permitted)?;
+            let ctx_table = permission_view_ctx_table(lua, &args_request)?;
             Ok(MultiValue::from_vec(vec![
                 LuaValue::Table(req_table),
                 LuaValue::Table(ctx_table),
             ]))
         };
+        let chain_observer: Arc<dyn SyncChainObserver> = observer.clone();
         let chain = run_host_chain_sync_with(
             lua,
             PERMISSION_PROMPT_VIEW_SLOT,
             default,
             args_for,
             &|_, _| true,
+            Some(chain_observer),
         );
         match chain {
-            Ok(values) => Ok(permission_view_body(values.and_then(|values| values.into_iter().next()))),
+            Ok(values) => Ok(permission_view_body(
+                values.and_then(|values| values.into_iter().next()),
+                observer.answer_plugin(),
+                &req,
+            )),
             Err(e) => {
                 tracing::warn!(
                     slot = PERMISSION_PROMPT_VIEW_SLOT,
                     plugins = %layer_plugins(lua, PERMISSION_PROMPT_VIEW_SLOT),
                     error = %strip_traceback(&e),
+                    request_id = %req.tool_id,
+                    generation = req.generation,
+                    layout_reason = req.layout_reason.as_str(),
+                    width = req.width,
+                    rows = req.available_rows,
                     "permission prompt view chain failed, keeping the built-in body"
                 );
                 Ok(None)
             }
         }
     };
-    let lines = match run_awaited(lua, gate, CancelToken::none(), deadline, run).await {
+    let lines = match run_view_awaited(lua, gate, CancelToken::none(), deadline, run).await {
         Ok(Ok(lines)) => lines,
         Ok(Err(e)) => {
             tracing::warn!(
                 slot = PERMISSION_PROMPT_VIEW_SLOT,
                 error = %strip_traceback(&e),
+                request_id = %req.tool_id,
+                generation = req.generation,
+                layout_reason = req.layout_reason.as_str(),
+                width = req.width,
+                rows = req.available_rows,
                 "permission prompt view could not run"
             );
             None
         }
         Err(reason) => {
+            let active = observer.active_plugin();
             tracing::warn!(
                 slot = PERMISSION_PROMPT_VIEW_SLOT,
+                plugin = active.as_deref().unwrap_or(""),
+                active_layer = ?active.as_deref(),
                 plugins = %layer_plugins(lua, PERMISSION_PROMPT_VIEW_SLOT),
                 reason,
+                request_id = %req.tool_id,
+                generation = req.generation,
+                layout_reason = req.layout_reason.as_str(),
+                width = req.width,
+                rows = req.available_rows,
                 "permission prompt view abandoned, keeping the built-in body"
             );
             None
@@ -9251,5 +9634,701 @@ mod tests {
             let _ = done_tx.send(());
         });
         done_rx.recv_timeout(LIMIT).expect(LOCAL_SET_ASLEEP);
+    }
+
+    mod permission_prompt_view_tests {
+        use super::*;
+        use crate::permission_view::PermissionViewReason;
+        use maki_agent::PromptCauseKind;
+
+        const VIEW_PLUGIN: &str = "viewer";
+        const OUTER_PLUGIN: &str = "outer";
+        const INNER_PLUGIN: &str = "inner";
+        const VIEW_SESSION: &str = "sess-view";
+        const VIEW_ID: &str = "call-view";
+        const VIEW_REASON: &str = "secret reason";
+        const VIEW_DETAIL: &str = "held secret detail";
+        const VIEW_PREVIEW: &str = "preview secret";
+        const VIEW_HIGHLIGHT: &str = "highlight secret";
+        const VIEW_BUILTIN: &str = "builtin content";
+        const VIEW_COMMAND: &str = "echo hi";
+        const VIEW_DESCRIPTION: &str = "say hi";
+        const VIEW_THEME_GEN: u64 = 42;
+        const VIEW_REQUEST_REV: u64 = 7;
+        const VIEW_LAYER_REV: u64 = 3;
+        const VIEW_PERMISSION_REV: u64 = 5;
+        const VIEW_QUEUED: usize = 2;
+
+        struct ViewHarness {
+            _watchdog: Watchdog,
+            lua: Lua,
+            plugins: PluginMap,
+            gate: Rc<InflightGate>,
+            ui_rx: UnboundedReceiver<UiAction>,
+            captured: Arc<Mutex<Option<Weak<SharedBuf>>>>,
+        }
+
+        impl ViewHarness {
+            fn new(grants: &[(&str, PluginPermissions)]) -> Self {
+                let lua = Lua::new();
+                let watchdog = Watchdog::spawn(&lua, Arc::new(AtomicBool::new(false)));
+                lua.set_app_data(BufferStore::new());
+                lua.set_app_data(SlotStore::new(Arc::new(LayeredTools::default())));
+                let plugins = PluginMap::default();
+                for (name, permissions) in grants {
+                    plugins.borrow_mut().insert(
+                        Arc::from(*name),
+                        PluginOwner {
+                            tools: HashMap::new(),
+                            revision_guard: None,
+                            permissions: permissions.clone(),
+                        },
+                    );
+                }
+                let (ui_tx, ui_rx) = unbounded_channel();
+                lua.set_app_data(HostUi(Some(ui_tx.clone())));
+                let plugin: Arc<str> = Arc::from(VIEW_PLUGIN);
+                let reach =
+                    PluginReach::new(PluginPermissions::trusted()).owned_by(Arc::clone(&plugin));
+                let ui = crate::api::ui::create_ui_table(&lua, Some(ui_tx), plugin, reach).unwrap();
+                lua.globals().set("ui", ui).unwrap();
+                let captured: Arc<Mutex<Option<Weak<SharedBuf>>>> = Arc::default();
+                let sink = Arc::clone(&captured);
+                let capture = lua
+                    .create_function(move |_, value: mlua::AnyUserData| {
+                        let handle = value.borrow::<BufHandle>()?;
+                        let click = handle.buf.click().is_some();
+                        *sink.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Arc::downgrade(&handle.buf));
+                        Ok(click)
+                    })
+                    .unwrap();
+                lua.globals().set("capture", capture).unwrap();
+                let live = lua
+                    .create_function(|lua, ()| {
+                        let live = lua
+                            .app_data_ref::<TaskHandle>()
+                            .map(|handle| lock_cell(&handle).bufs.live_buf().is_some());
+                        let in_view = in_view_scope(lua);
+                        Ok((live, in_view))
+                    })
+                    .unwrap();
+                lua.globals().set("live_state", live).unwrap();
+                Self {
+                    _watchdog: watchdog,
+                    gate: Rc::new(InflightGate::new(lua.clone())),
+                    lua,
+                    plugins,
+                    ui_rx,
+                    captured,
+                }
+            }
+
+            fn add_layer(&self, plugin: &str, ceiling: Option<Ceiling>, body: &str) {
+                let source = format!("return function(prev, req, ctx)\n{body}\nend");
+                let func: Function = self.lua.load(source).eval().unwrap();
+                self.lua
+                    .app_data_mut::<SlotStore>()
+                    .unwrap()
+                    .slots
+                    .entry(PERMISSION_PROMPT_VIEW_SLOT.to_owned())
+                    .or_default()
+                    .layers
+                    .push(SlotLayer {
+                        plugin: Arc::from(plugin),
+                        func,
+                        ceiling,
+                    });
+            }
+
+            async fn run(&self, req: PermissionPromptViewRequest) -> Option<PermissionPromptBody> {
+                permission_prompt_view(&self.lua, &self.plugins, &self.gate, req).await
+            }
+
+            fn eval_bool(&self, expr: &str) -> bool {
+                self.lua.load(format!("return {expr}")).eval().unwrap()
+            }
+
+            fn eval_string(&self, expr: &str) -> String {
+                self.lua.load(format!("return {expr}")).eval().unwrap()
+            }
+
+            fn flashes(&mut self) -> Vec<String> {
+                iter::from_fn(|| self.ui_rx.try_recv().ok())
+                    .filter_map(|action| match action {
+                        UiAction::Flash(msg) => Some(msg),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        fn grants_session_read(plugin: &str) -> PluginPermissions {
+            PluginPermissions::from_approved(["session_read"]).owned_by(Arc::from(plugin))
+        }
+
+        fn view_request() -> PermissionPromptViewRequest {
+            let cause = PromptCause::at_scope(PromptCauseKind::NoMatchingAllowRule, VIEW_COMMAND)
+                .with_detail(VIEW_DETAIL);
+            let rule = PromptScopeRule {
+                scope: VIEW_COMMAND.into(),
+                rule: Some("echo *".into()),
+                matched_rule: None,
+                held_rule: None,
+                cause: Some(cause.clone()),
+            };
+            PermissionPromptViewRequest {
+                generation: 1,
+                tool: "bash".into(),
+                tool_id: VIEW_ID.into(),
+                input: serde_json::json!({"command": VIEW_COMMAND, "description": VIEW_DESCRIPTION}),
+                scopes: vec![VIEW_COMMAND.into()],
+                allow_scopes: vec!["echo *".into()],
+                reason: Some(VIEW_REASON.into()),
+                subagent_id: Some("agent-1".into()),
+                task_id: Some("task-1".into()),
+                session_id: VIEW_SESSION.into(),
+                queued: VIEW_QUEUED,
+                project_answers: "saved",
+                project_trusted: true,
+                scope_rules: vec![rule],
+                facts: PromptToolFacts {
+                    description: Some(VIEW_DESCRIPTION.into()),
+                    ..Default::default()
+                },
+                bash: Some(BashAnalysis {
+                    steps: vec![VIEW_COMMAND.into()],
+                    ..Default::default()
+                }),
+                cause: Some(cause.clone()),
+                causes: vec![cause],
+                display: Some(PromptDisplay {
+                    description: Some(VIEW_DESCRIPTION.into()),
+                    ..Default::default()
+                }),
+                preview: Some(PromptPreview {
+                    lines: vec![SnapshotLine::plain(VIEW_PREVIEW.into())],
+                    language: Some("bash".into()),
+                    highlighted: true,
+                }),
+                highlight: Some(PromptHighlight {
+                    theme_generation: VIEW_THEME_GEN,
+                    lines: vec![SnapshotLine::plain(VIEW_HIGHLIGHT.into())],
+                }),
+                reason_is_content: true,
+                request_revision: VIEW_REQUEST_REV,
+                layer_revision: VIEW_LAYER_REV,
+                permission_revision: VIEW_PERMISSION_REV,
+                width: 80,
+                available_rows: 12,
+                expanded: true,
+                layout_reason: PermissionViewReason::Expand,
+                theme_generation: VIEW_THEME_GEN,
+                builtin_body: vec![SnapshotLine::plain(VIEW_BUILTIN.into())],
+            }
+        }
+
+        fn body_text(body: &PermissionPromptBody) -> String {
+            body.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>()
+                .join("|")
+        }
+
+        #[tokio::test]
+        async fn view_context_and_request_expose_the_shared_model_without_has_layers() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                seen = {
+                    tool = req.tool,
+                    tool_id = req.tool_id,
+                    command = req.input.command,
+                    scopes = req.scopes,
+                    allow_scopes = req.allow_scopes,
+                    cause_kind = req.cause.kind,
+                    cause_detail = req.cause.detail,
+                    rule_scope = req.scope_rules[1].scope,
+                    fact_description = req.facts.description,
+                    bash_step = req.bash.steps[1],
+                    display_description = req.display.description,
+                    preview_line = req.preview.lines[1][1][1],
+                    highlight_theme = req.highlight.theme_generation,
+                    reason = req.reason,
+                    redacted = req.redacted,
+                    subagent_id = req.subagent_id,
+                    task_id = req.task_id,
+                    session_id = req.session_id,
+                    queued = req.queued,
+                    project_answers = req.project_answers,
+                    project_trusted = req.project_trusted,
+                    request_revision = req.request_revision,
+                    layer_revision = req.layer_revision,
+                    permission_revision = req.permission_revision,
+                    width = ctx.width,
+                    available_rows = ctx.available_rows,
+                    expanded = ctx.expanded,
+                    layout_reason = ctx.reason,
+                    theme_generation = ctx.theme_generation,
+                    req_has_layers = req.has_layers ~= nil,
+                    ctx_has_layers = ctx.has_layers ~= nil,
+                }
+                return prev(req, ctx)
+                "#,
+            );
+            let req = view_request();
+            let builtin = req.builtin_body.clone();
+            let body = harness.run(req).await.expect("default body");
+            assert_eq!(body.lines, builtin);
+            let flag = |name: &str| harness.eval_bool(&format!("seen.{name}"));
+            let text = |name: &str| harness.eval_string(&format!("seen.{name}"));
+            assert_eq!(text("tool"), "bash");
+            assert_eq!(text("tool_id"), VIEW_ID);
+            assert_eq!(text("command"), VIEW_COMMAND);
+            assert_eq!(text("cause_kind"), "no_matching_allow_rule");
+            assert_eq!(text("cause_detail"), VIEW_DETAIL);
+            assert_eq!(text("rule_scope"), VIEW_COMMAND);
+            assert_eq!(text("fact_description"), VIEW_DESCRIPTION);
+            assert_eq!(text("bash_step"), VIEW_COMMAND);
+            assert_eq!(text("display_description"), VIEW_DESCRIPTION);
+            assert_eq!(text("preview_line"), VIEW_PREVIEW);
+            assert_eq!(text("reason"), VIEW_REASON);
+            assert_eq!(text("layout_reason"), "expand");
+            assert_eq!(text("project_answers"), "saved");
+            assert_eq!(
+                harness.eval_string("table.concat(seen.scopes, ',')"),
+                VIEW_COMMAND
+            );
+            assert_eq!(
+                harness.eval_string("table.concat(seen.allow_scopes, ',')"),
+                "echo *"
+            );
+            assert!(!flag("redacted"));
+            assert_eq!(
+                harness.eval_string("tostring(seen.highlight_theme)"),
+                VIEW_THEME_GEN.to_string()
+            );
+            assert_eq!(
+                harness.eval_string("tostring(seen.theme_generation)"),
+                VIEW_THEME_GEN.to_string()
+            );
+            assert_eq!(
+                harness.eval_string("tostring(seen.request_revision)"),
+                VIEW_REQUEST_REV.to_string()
+            );
+            assert_eq!(
+                harness.eval_string("tostring(seen.layer_revision)"),
+                VIEW_LAYER_REV.to_string()
+            );
+            assert_eq!(
+                harness.eval_string("tostring(seen.permission_revision)"),
+                VIEW_PERMISSION_REV.to_string()
+            );
+            assert_eq!(harness.eval_string("tostring(seen.available_rows)"), "12");
+            assert!(flag("expanded"));
+            assert!(!flag("req_has_layers"), "no tautological flag on req");
+            assert!(!flag("ctx_has_layers"), "no tautological flag on ctx");
+        }
+
+        #[tokio::test]
+        async fn unprivileged_layer_gets_redacted_view_and_default_and_warns_once() {
+            let mut harness = ViewHarness::new(&[(VIEW_PLUGIN, PluginPermissions::denied())]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                seen = {
+                    redacted = req.redacted,
+                    tool = req.tool,
+                    tool_id = req.tool_id,
+                    session_id = req.session_id,
+                    queued = req.queued,
+                    project_answers = req.project_answers,
+                    project_trusted = req.project_trusted,
+                    cause_kind = req.cause.kind,
+                    cause_scope_missing = req.cause.scope == nil,
+                    cause_detail_missing = req.cause.detail == nil,
+                    input_missing = req.input == nil,
+                    scopes_missing = req.scopes == nil,
+                    allow_missing = req.allow_scopes == nil,
+                    rules_missing = req.scope_rules == nil,
+                    facts_missing = req.facts == nil,
+                    bash_missing = req.bash == nil,
+                    display_missing = req.display == nil,
+                    preview_missing = req.preview == nil,
+                    highlight_missing = req.highlight == nil,
+                    reason_missing = req.reason == nil,
+                    theme_generation = ctx.theme_generation,
+                }
+                return prev(req, ctx)
+                "#,
+            );
+            let body = harness.run(view_request()).await.expect("default body");
+            let mut second = view_request();
+            second.generation = 2;
+            let _ = harness.run(second).await.expect("default body again");
+            assert!(harness.eval_bool("seen.redacted"));
+            assert_eq!(harness.eval_string("seen.tool"), "bash");
+            assert_eq!(harness.eval_string("seen.tool_id"), VIEW_ID);
+            assert_eq!(harness.eval_string("seen.session_id"), VIEW_SESSION);
+            assert_eq!(
+                harness.eval_string("seen.cause_kind"),
+                "no_matching_allow_rule"
+            );
+            assert_eq!(
+                harness.eval_string("tostring(seen.queued)"),
+                VIEW_QUEUED.to_string()
+            );
+            assert_eq!(harness.eval_string("seen.project_answers"), "saved");
+            assert!(harness.eval_bool("seen.project_trusted"));
+            assert!(harness.eval_bool("seen.cause_scope_missing"));
+            assert!(harness.eval_bool("seen.cause_detail_missing"));
+            assert!(harness.eval_bool("seen.input_missing"));
+            assert!(harness.eval_bool("seen.scopes_missing"));
+            assert!(harness.eval_bool("seen.allow_missing"));
+            assert!(harness.eval_bool("seen.rules_missing"));
+            assert!(harness.eval_bool("seen.facts_missing"));
+            assert!(harness.eval_bool("seen.bash_missing"));
+            assert!(harness.eval_bool("seen.display_missing"));
+            assert!(harness.eval_bool("seen.preview_missing"));
+            assert!(harness.eval_bool("seen.highlight_missing"));
+            assert!(harness.eval_bool("seen.reason_missing"));
+            let text = body_text(&body);
+            assert!(!text.contains(VIEW_BUILTIN), "{text}");
+            assert!(!text.contains(VIEW_COMMAND), "{text}");
+            assert!(text.contains("tool"), "{text}");
+            assert!(text.contains(VIEW_ID), "{text}");
+            let flashes = harness.flashes();
+            assert_eq!(flashes.len(), 1, "warn once per plugin: {flashes:?}");
+            assert!(flashes[0].contains(VIEW_PLUGIN), "{flashes:?}");
+        }
+
+        #[tokio::test]
+        async fn ceiling_limited_layer_is_redacted_while_own_grants_allow_content() {
+            let grants = grants_session_read(VIEW_PLUGIN);
+            let mut ceiling_grants = grants.clone();
+            ceiling_grants.set(Permission::SessionRead, false);
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants)]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                Some(Ceiling(ceiling_grants)),
+                r#"
+                seen = {
+                    redacted = req.redacted,
+                    input_missing = req.input == nil,
+                    preview_missing = req.preview == nil,
+                }
+                return prev(req, ctx)
+                "#,
+            );
+            let body = harness.run(view_request()).await.expect("default body");
+            assert!(harness.eval_bool("seen.redacted"));
+            assert!(harness.eval_bool("seen.input_missing"));
+            assert!(harness.eval_bool("seen.preview_missing"));
+            assert!(!body_text(&body).contains(VIEW_BUILTIN));
+        }
+
+        #[tokio::test]
+        async fn non_content_reason_stays_visible_without_session_read() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, PluginPermissions::denied())]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                seen_reason = req.reason
+                seen_input_missing = req.input == nil
+                return nil
+                "#,
+            );
+            let mut req = view_request();
+            req.reason_is_content = false;
+            let _ = harness.run(req).await;
+            assert_eq!(harness.eval_string("seen_reason"), VIEW_REASON);
+            assert!(harness.eval_bool("seen_input_missing"));
+        }
+
+        #[tokio::test]
+        async fn unprivileged_outer_never_receives_privileged_inner_content() {
+            let harness = ViewHarness::new(&[
+                (INNER_PLUGIN, grants_session_read(INNER_PLUGIN)),
+                (OUTER_PLUGIN, PluginPermissions::denied()),
+            ]);
+            harness.add_layer(
+                INNER_PLUGIN,
+                None,
+                r#"
+                inner = { input_missing = req.input == nil, redacted = req.redacted }
+                return nil
+                "#,
+            );
+            harness.add_layer(
+                OUTER_PLUGIN,
+                None,
+                r#"
+                outer = { input_missing = req.input == nil, redacted = req.redacted }
+                return prev(req, ctx)
+                "#,
+            );
+            let body = harness.run(view_request()).await.expect("default body");
+            assert!(harness.eval_bool("inner.input_missing"));
+            assert!(harness.eval_bool("inner.redacted"));
+            assert!(harness.eval_bool("outer.input_missing"));
+            assert!(harness.eval_bool("outer.redacted"));
+            let text = body_text(&body);
+            assert!(!text.contains(VIEW_BUILTIN), "{text}");
+            assert!(!text.contains(VIEW_COMMAND), "{text}");
+        }
+
+        #[tokio::test]
+        async fn privileged_outer_sees_content_but_prev_stays_limited_by_inner_layer() {
+            let harness = ViewHarness::new(&[
+                (INNER_PLUGIN, PluginPermissions::denied()),
+                (OUTER_PLUGIN, grants_session_read(OUTER_PLUGIN)),
+            ]);
+            harness.add_layer(
+                INNER_PLUGIN,
+                None,
+                r#"
+                inner_input_missing = req.input == nil
+                return nil
+                "#,
+            );
+            harness.add_layer(
+                OUTER_PLUGIN,
+                None,
+                r#"
+                outer_command = req.input.command
+                outer_redacted = req.redacted
+                return prev(req, ctx)
+                "#,
+            );
+            let body = harness.run(view_request()).await.expect("default body");
+            assert!(harness.eval_bool("inner_input_missing"));
+            assert_eq!(harness.eval_string("outer_command"), VIEW_COMMAND);
+            assert!(!harness.eval_bool("outer_redacted"));
+            let text = body_text(&body);
+            assert!(!text.contains(VIEW_BUILTIN), "{text}");
+        }
+
+        #[tokio::test]
+        async fn fully_privileged_chain_receives_highlighted_default() {
+            let harness = ViewHarness::new(&[
+                (INNER_PLUGIN, grants_session_read(INNER_PLUGIN)),
+                (OUTER_PLUGIN, grants_session_read(OUTER_PLUGIN)),
+            ]);
+            harness.add_layer(
+                INNER_PLUGIN,
+                None,
+                r#"
+                inner_highlight = req.highlight.theme_generation
+                return nil
+                "#,
+            );
+            harness.add_layer(
+                OUTER_PLUGIN,
+                None,
+                r#"
+                outer_highlight = req.highlight.theme_generation
+                return prev(req, ctx)
+                "#,
+            );
+            let req = view_request();
+            let builtin = req.builtin_body.clone();
+            let body = harness.run(req).await.expect("default body");
+            assert_eq!(body.lines, builtin);
+            assert_eq!(
+                harness.eval_string("tostring(inner_highlight)"),
+                VIEW_THEME_GEN.to_string()
+            );
+            assert_eq!(
+                harness.eval_string("tostring(outer_highlight)"),
+                VIEW_THEME_GEN.to_string()
+            );
+        }
+
+        #[tokio::test]
+        async fn temporary_buf_snapshot_is_immutable_does_not_claim_live_slot_and_cleans_up() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                local b = ui.buf()
+                live_seen, in_view_seen = live_state()
+                b:on("change", function() error("change handler ran") end)
+                b:on("click", function() error("click handler ran") end)
+                click_present = capture(b)
+                b:line("custom temp")
+                saved = b
+                return { body = b }
+                "#,
+            );
+            let body = harness.run(view_request()).await.expect("custom body");
+            assert_eq!(body_text(&body), "custom temp");
+            assert!(
+                !harness.eval_bool("live_seen"),
+                "non-scratch must not claim live slot"
+            );
+            assert!(harness.eval_bool("in_view_seen"));
+            assert!(
+                !harness.eval_bool("click_present"),
+                "buf:on is inert in the view"
+            );
+
+            let weak = harness
+                .captured
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("layer captured the buffer");
+            let arc = weak.upgrade().expect("Lua global keeps the userdata alive");
+            drop(arc);
+
+            harness
+                .lua
+                .load("saved:line('after return')")
+                .exec()
+                .unwrap();
+            assert_eq!(body_text(&body), "custom temp");
+
+            harness.lua.load("saved = nil").exec().unwrap();
+            harness.lua.gc_collect().unwrap();
+            assert!(
+                weak.upgrade().is_none(),
+                "view buffers are released at scope end"
+            );
+        }
+
+        #[tokio::test]
+        async fn scratch_buf_in_view_is_accepted_too() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                local b = ui.buf({ scratch = true })
+                live_seen = live_state()
+                b:line("scratch temp")
+                return b
+                "#,
+            );
+            let body = harness.run(view_request()).await.expect("custom body");
+            assert_eq!(body_text(&body), "scratch temp");
+            assert!(!harness.eval_bool("live_seen"));
+        }
+
+        #[tokio::test]
+        async fn normal_task_non_scratch_buf_claims_live_slot() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, PluginPermissions::trusted())]);
+            let scope = TaskScope::new(&harness.lua, task_cell(None));
+            let handle = Arc::clone(scope.handle());
+            {
+                let _active = scope.enter();
+                harness.lua.load("local b = ui.buf()").exec().unwrap();
+            }
+            assert!(lock_cell(&handle).bufs.live_buf().is_some());
+        }
+
+        #[tokio::test]
+        async fn host_commands_are_inert_and_windows_rejected_in_view() {
+            let mut harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                local b = ui.buf()
+                local ok, err = pcall(ui.open_win, b, {})
+                win_ok = ok
+                win_err = tostring(err)
+                ui.flash("nope")
+                ui.set_window_title("nope")
+                ui.set_mode("i")
+                ui.set_cursor_shape("beam")
+                ui.chat_item({ id = "nope", role = "system", text = "nope" })
+                ui.status_segment({ id = "nope", text = "nope" })
+                ui.input_rules({ ns = "view" })
+                ui.set_status_hint({ { "a", "b" } })
+                b:line("still ok")
+                return b
+                "#,
+            );
+            let body = harness.run(view_request()).await.expect("body");
+            assert_eq!(body_text(&body), "still ok");
+            assert!(!harness.eval_bool("win_ok"));
+            assert!(
+                harness.eval_string("win_err").contains(VIEW_COMMAND_ERR),
+                "open_win must be rejected"
+            );
+            assert!(harness.flashes().is_empty(), "no host action may escape");
+        }
+
+        #[tokio::test]
+        async fn invalid_returns_and_throw_fall_back_and_layer_stays_eligible() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                if mode == "throw" then error("boom") end
+                if mode == "string" then return "nope" end
+                if mode == "function" then return function() end end
+                if mode == "table" then return { other = 1 } end
+                if mode == "yield" then coroutine.yield("park") end
+                local b = ui.buf({ scratch = true })
+                b:line("ok")
+                return b
+                "#,
+            );
+            for (generation, mode) in ["throw", "string", "function", "table", "yield"]
+                .into_iter()
+                .enumerate()
+            {
+                harness.lua.globals().set("mode", mode).unwrap();
+                let mut req = view_request();
+                req.generation = generation as u64 + 1;
+                let out = harness.run(req).await;
+                assert!(out.is_none(), "{mode} must fall back to the built-in body");
+            }
+            harness.lua.globals().set("mode", "").unwrap();
+            let mut req = view_request();
+            req.generation = 100;
+            let out = harness.run(req).await.expect("layer still eligible");
+            assert_eq!(body_text(&out), "ok");
+        }
+
+        #[tokio::test]
+        async fn busy_layer_is_abandoned_at_the_shared_deadline_and_falls_back() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                if mode == "busy" then while true do end end
+                local b = ui.buf({ scratch = true })
+                b:line("ok")
+                return b
+                "#,
+            );
+            harness.lua.globals().set("mode", "busy").unwrap();
+            let out = timeout(Duration::from_secs(5), harness.run(view_request()))
+                .await
+                .expect("the deadline must end the busy layer");
+            assert!(out.is_none());
+            harness.lua.globals().set("mode", "").unwrap();
+            let mut req = view_request();
+            req.generation = 2;
+            let out = harness.run(req).await.expect("layer stays eligible");
+            assert_eq!(body_text(&out), "ok");
+        }
+
+        #[tokio::test]
+        async fn view_with_no_layers_returns_no_body_without_calling_any_plugin() {
+            let harness = ViewHarness::new(&[]);
+            assert!(harness.run(view_request()).await.is_none());
+        }
     }
 }

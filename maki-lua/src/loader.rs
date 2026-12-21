@@ -1167,6 +1167,19 @@ impl EventHandle {
         self.layered.layers_surface(PERMISSION_PROMPT_VIEW_SLOT)
     }
 
+    pub fn layer_revision(&self) -> u64 {
+        self.layered.layer_revision()
+    }
+
+    pub fn permission_revision(&self) -> u64 {
+        self.layered.permission_revision()
+    }
+
+    #[doc(hidden)]
+    pub fn bump_layer_revision_for_test(&self) {
+        self.layered.bump_layer_revision();
+    }
+
     /// Asks the `ui.permission_prompt` chain for the prompt body described by
     /// {req}. Without a layer the host's own body snapshot comes straight
     /// back. With layers, the receiver answers `None` when a layer failed and

@@ -44,6 +44,7 @@ pub use maki_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutpu
 pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
 pub mod diff;
+pub mod permission_prompt;
 pub mod permissions;
 pub mod prompt;
 pub mod template;
@@ -60,12 +61,14 @@ pub use maki_providers::{
     EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, TaskEnd, ThinkingConfig,
 };
 pub use types::{
-    AgentEvent, BufWatch, BufferSnapshot, CallRecord, CostTally, DoneReason, Envelope, EventSender,
-    EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InputId, InstructionBlock,
-    NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker, SessionEndReason,
-    SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, SteerKind,
-    SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput, ToolPart, ToolStartEvent,
-    TurnCompleteEvent, UiWaker, event_stream, parse_reveal, reveal_style,
+    AgentEvent, BashAnalysis, BufWatch, BufferSnapshot, CallRecord, CostTally, DoneReason,
+    Envelope, EventSender, EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InputId,
+    InstructionBlock, NO_FILES_FOUND, PartStatus, PermissionPromptDetails, PermissionPromptModel,
+    PromptCause, PromptCauseKind, PromptDiffBlock, PromptDisplay, PromptHighlight, PromptPreview,
+    PromptRange, PromptScopeRule, PromptToolFacts, RunLedger, RunOrigin, RunTotals, RunTracker,
+    SessionEndReason, SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle,
+    SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput, ToolPart,
+    ToolStartEvent, TurnCompleteEvent, UiWaker, event_stream, parse_reveal, reveal_style,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

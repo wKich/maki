@@ -16,7 +16,7 @@ use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, pair};
 use crate::key::Key;
 use crate::plugin_permissions::{PluginPermissions, require};
-use crate::runtime::plugin_loaded;
+use crate::runtime::{plugin_loaded, view_scope_inert};
 
 static NEXT_KEYMAP_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TICKET_ID: AtomicU64 = AtomicU64::new(1);
@@ -833,6 +833,9 @@ fn set(
     rhs: mlua::Function,
     opts: Option<Table>,
 ) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.keymap.set") {
+        return Ok(());
+    }
     let modes = parse_modes(mode)?;
     let key = accept_key(&lhs)?;
     let buffer = parse_buffer(opts.as_ref())?;
@@ -890,6 +893,9 @@ fn del(
     lhs: String,
     opts: Option<Table>,
 ) -> LuaResult<()> {
+    if view_scope_inert(lua, "maki.keymap.del") {
+        return Ok(());
+    }
     let modes = parse_modes(mode)?;
     let key = Key::parse(&lhs).map_err(mlua::Error::runtime)?;
     let buffer = parse_buffer(opts.as_ref())?;

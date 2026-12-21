@@ -44,13 +44,13 @@ use crate::api::util::command::{
 };
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json};
 use crate::api::util::ctx::{LuaCtx, RestoreCtx};
-use crate::api::util::pair::{Pair, try_pair};
+use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::plugin_permissions::{
     MANIFEST_FILE, Permission, PluginPermissions, PluginReach, require,
 };
 use crate::runtime::{
     HintContent, Lineage, LiveCtx, PromptHintCallbacks, PromptHintRegistration, PromptTarget,
-    Request,
+    Request, VIEW_COMMAND_ERR, view_scope_inert,
 };
 
 const TOOL_NAME_MAX: usize = 64;
@@ -1270,6 +1270,9 @@ async fn run_command(
     #[ctx] caller: PluginReach,
     cmdline: String,
 ) -> LuaResult<Pair<bool>> {
+    if view_scope_inert(&lua, "maki.api.run_command") {
+        return Ok(err_pair(VIEW_COMMAND_ERR));
+    }
     let depth = Lineage::current(&lua).command_depth.saturating_add(1);
     let reply = try_pair!(
         ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::RunCommand {

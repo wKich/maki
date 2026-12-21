@@ -1383,11 +1383,15 @@ layer. It costs what a layer on the same call does. See
 
 `ui.permission_prompt` formats the body of the permission prompt. A layer
 takes `function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }`,
-or defers with `nil` or `prev(req, ctx)`. The chain is synchronous, has
-500 ms and falls back to the built-in body on failure. `session_read`
-gates `input`, `scopes` and `allow_scopes`. Without it `req.redacted` is
-`true` and maki warns once. See
-[`maki.ui`](/docs/lua-api/#maki-ui-permission-prompt-body).
+or defers with `nil` or `prev(req, ctx)`. The host skips Lua and
+pre-highlighting when no layer exists. The chain is synchronous, shares one
+500 ms deadline and falls back to the built-in body on any failure. Each
+layer sees a view built for its own grants and ceiling, and redaction
+attenuates inward through `prev`. `session_read` gates every content field,
+including `input`, `scopes`, `allow_scopes`, normalized tool facts, bash
+analysis, display metadata, previews, highlights and content-bearing
+reasons. Without it `req.redacted` is `true` and maki warns once per plugin.
+See [`maki.ui`](/docs/lua-api/#maki-ui-permission-prompt-body).
 
 Wrapping a slot another plugin declared steers a chain that plugin's
 callers trust, so it costs whatever the owner priced it at in
@@ -8163,29 +8167,76 @@ not saved.
 ### Permission prompt body
 
 The `ui.permission_prompt` slot formats the body of the permission
-prompt. Its default is the built-in body, a `Buf` with the requested
-scopes and allow scopes. A layer takes
+prompt. Its default is the host-highlighted built-in body, a `Buf` with
+the requested scopes and allow scopes. A layer takes
 `function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }` to
 replace the body, or nothing or `prev(req, ctx)` to defer. The body
 renders only inside the host-owned viewport. The header, notices,
 hints, scroll and expand keys, answer keys, confirmations, deny editor,
 queue and panel layout stay host-owned. Custom views apply only to the
 TUI and do not change ACP, SDK, headless, print, session files or
-permission decisions.
+permission decisions. When no plugin layers the slot, maki draws the
+built-in body directly and never calls Lua or pre-highlights a view.
 
-`req` is read-only and carries `tool`, `tool_id`, `reason`,
-`subagent_id`, `task_id`, `session_id`, `queued`, `project_answers`,
-`project_trusted` and `redacted`. With `session_read` it also carries
-`input`, `scopes` and `allow_scopes`. Without `session_read` those
-fields are withheld, `redacted` is `true`, and maki warns once for the
-plugin. Structural metadata remains available either way.
+`req` is read-only and carries `tool`, `tool_id`, `subagent_id`,
+`task_id`, `session_id`, `queued`, `project_answers`,
+`project_trusted`, `request_revision`, `layer_revision`,
+`permission_revision`, `redacted`, `cause` and `causes`. A cause is
+`{ kind }`, one of `"no_matching_allow_rule"`, `"outside_cwd"`,
+`"rule_held_or_escaped"`, `"plugin_escalation"` or
+`"forced_or_complex_construct"`. `reason` appears when the request
+reason is not content, or with `session_read`. With `session_read` the
+request also carries content fields: `input`, `scopes`, `allow_scopes`,
+`scope_rules` (each `{ scope, rule, matched_rule, held_rule, cause }`),
+`facts` (`description`, `workdir`, `timeout`, `background`, `paths`,
+`ranges`, `diffs`), `bash` (`steps`, `pipelines`, `redirects`,
+`heredocs`, `complex`, `forced`), `display` (`description`, `workdir`,
+`timeout`, `background`, `effective_command`, `rewritten`,
+`metadata`), `preview` (`lines`, `language`, `highlighted`),
+`highlight` (`theme_generation`, `lines`), `reason`, and each cause's
+`scope` and `detail`. Without `session_read` every content field is
+withheld, `redacted` is `true`, and maki warns once for that plugin.
+Structural metadata and cause kinds remain available either way.
 
-`ctx` carries `width` (body columns), `available_rows`, `expanded` and
-`reason`: `"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`.
+Redaction is per layer and attenuates inward: an inner layer and the
+default `prev` run under the intersection of their own grants and
+ceiling with every outer layer's effective grants. An unprivileged
+outer layer wrapping a privileged inner layer never receives content
+through `prev`. A privileged outer layer still sees its own request
+content, while a body returned through `prev` stays limited by the
+layers that produced it.
+
+`ctx` carries `width` (body columns), `available_rows`, `expanded`,
+`reason` (`"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`)
+and `theme_generation`. There is no layer presence flag: the host skips
+Lua entirely when no layer exists. A theme change bumps the generation
+and re-requests the view with the `"theme"` reason.
+
+A layer may create a `Buf` in the view with or without `scratch = true`.
+View buffers are temporary: a non-scratch buffer does not claim the live
+tool output slot, and the returned body is converted to an immutable
+snapshot at the reply boundary, so later mutations do not change what
+renders. Click and change handlers registered with `buf:on` stay on the
+temporary buffer. Host commands called from the view, such as UI
+actions, keymap or tool changes, window changes and input edits, are
+ignored or rejected with a log. Temporary buffers and their tracked
+handlers are released when the request scope ends.
+
+The host pre-highlights the default body with the shared block cache and
+current theme generation, so synchronous layers receive prepared
+highlight data and never call async `maki.ui.highlight`. A default body
+over the host budget (64 KiB or 512 lines) falls back to plain
+snapshots.
+
 The chain runs synchronously on the Lua thread and must not await. It
-has 500 ms to answer. A throw, invalid return, timeout or yielded call
-falls back to the built-in body for that request and never blocks an
-answer. Layering costs no permission. Only content fields need
+has one shared 500 ms deadline. A throw, invalid return (a non-`Buf`, a
+table without a `body`, or a function), yield or deadline expiry falls
+back to the built-in body for that request. Each failure is logged with
+slot, plugin, error, request id, generation, layout reason, width and
+rows. When the shared deadline abandons the chain, the log names the
+active layer. Repeated failures are logged per generation and do not
+disable the layer for later requests. The prompt stays open and
+answerable. Layering costs no permission. Only content fields need
 `session_read`.
 
 ```lua
@@ -8215,6 +8266,12 @@ float that opens during a tool call would take that spot away, so
 create its buffer with `{ scratch = true }`. It matches nvim's
 `nvim_create_buf(false, true)`. A buffer belongs to the task that
 made it, so this throws at a plugin's top level.
+
+Inside a `ui.permission_prompt` view, every created buffer is temporary
+even without `scratch = true`: it does not claim the live tool output slot,
+and the host snapshots the returned body at the reply boundary so later
+mutations do not change the display. Temporary buffers, including handlers
+registered with `buf:on`, are released when the view request ends.
 
 **Parameters:**
 
@@ -9535,6 +9592,8 @@ Supported events:
   `lines`, `set_lines`). Must not yield.
 
 Calling `on()` again for the same event replaces the previous handler.
+Inside a `ui.permission_prompt` view, `on()` is inert and logs a warning,
+because temporary view buffers cannot hand handlers to the host.
 
 **Parameters:**
 

@@ -2,7 +2,11 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
-use maki_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
+use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
+use maki_agent::{
+    PermissionPromptDetails, PermissionPromptModel, PromptHighlight, PromptScopeRule, SnapshotLine,
+    SnapshotSpan, SpanStyle,
+};
 use maki_config::ToolKey;
 use maki_config::project::TrustState;
 use maki_lua::{PermissionPromptViewRequest, PermissionViewReason};
@@ -24,6 +28,8 @@ use crate::theme;
 const TITLE: &str = " Permission Required ";
 const COLLAPSED_BODY_ROWS: u16 = 6;
 const INDICATOR_PREFIX: &str = "  ";
+const HIGHLIGHT_MAX_BYTES: usize = 64 * 1024;
+const HIGHLIGHT_MAX_LINES: usize = 512;
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -166,18 +172,22 @@ impl ProjectAnswers {
 }
 
 struct Request {
-    id: String,
-    tool: ToolKey,
-    input: Value,
-    scopes: Vec<String>,
-    subagent_id: Option<String>,
-    task_id: Option<String>,
-    session_id: String,
-    allow_scopes: Vec<String>,
+    model: PermissionPromptModel,
     project_answers: ProjectAnswers,
-    /// Set when a plugin escalated the call, so the user sees why they are
-    /// asked about a call their rules might have let through.
-    reason: Option<String>,
+}
+
+impl Request {
+    fn id(&self) -> &str {
+        &self.model.id
+    }
+
+    fn subagent_id(&self) -> Option<&str> {
+        self.model.details.subagent_id.as_deref()
+    }
+
+    fn details(&self) -> &PermissionPromptDetails {
+        &self.model.details
+    }
 }
 
 /// An answer carries the ask it settles: the agent only accepts one naming the
@@ -221,6 +231,7 @@ pub struct PermissionPrompt {
     scroll: u16,
     viewport_rows: u16,
     custom_body: Option<Vec<SnapshotLine>>,
+    next_revision: u64,
 }
 
 impl Overlay for PermissionPrompt {
@@ -255,9 +266,11 @@ impl PermissionPrompt {
             scroll: 0,
             viewport_rows: COLLAPSED_BODY_ROWS,
             custom_body: None,
+            next_revision: 0,
         }
     }
 
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
@@ -271,27 +284,61 @@ impl PermissionPrompt {
         project_answers: ProjectAnswers,
         reason: Option<String>,
     ) {
+        let details = PermissionPromptDetails {
+            session_id,
+            task_id,
+            subagent_id,
+            project_answers: Some(project_answers.as_str().to_owned()),
+            project_trusted: project_answers.is_trusted(),
+            reason_is_content: reason.is_some(),
+            ..Default::default()
+        };
+        let model = PermissionPromptModel::new(id, tool, input, scopes, reason, details);
+        self.push_model(model, project_answers);
+    }
+
+    pub fn push_model(
+        &mut self,
+        mut model: PermissionPromptModel,
+        project_answers: ProjectAnswers,
+    ) {
+        self.fill_model_details(&mut model);
+        let revision = self.next_revision;
+        self.next_revision = revision + 1;
+        model.details.request_revision = revision;
+        model.details.project_answers = Some(project_answers.as_str().to_owned());
+        model.details.project_trusted = project_answers.is_trusted();
+        model.details.queue_depth = self.queue.len();
         if self.queue.is_empty() {
             self.reset_entry();
         }
-        let allow_scopes = generalized_scopes(&tool, &scopes);
-        let allow_scopes = if allow_scopes == scopes {
-            vec![]
-        } else {
-            allow_scopes
-        };
         self.queue.push_back(Request {
-            id,
-            tool,
-            input,
-            scopes,
-            subagent_id,
-            task_id,
-            session_id,
-            allow_scopes,
+            model,
             project_answers,
-            reason,
         });
+    }
+
+    fn fill_model_details(&self, model: &mut PermissionPromptModel) {
+        let allow = generalized_scopes(&model.tool, &model.scopes);
+        if model.details.allow_scopes.is_empty() {
+            model.details.allow_scopes = if allow == model.scopes {
+                vec![]
+            } else {
+                allow.clone()
+            };
+        }
+        if model.details.scope_rules.is_empty() && !model.scopes.is_empty() {
+            model.details.scope_rules = model
+                .scopes
+                .iter()
+                .enumerate()
+                .map(|(i, scope)| PromptScopeRule {
+                    scope: scope.clone(),
+                    rule: allow.get(i).filter(|rule| *rule != scope).cloned(),
+                    ..Default::default()
+                })
+                .collect();
+        }
     }
 
     fn reset_entry(&mut self) {
@@ -306,7 +353,7 @@ impl PermissionPrompt {
     /// A cancelled subagent has nothing left to answer with, so its asks leave
     /// with it instead of parking the panel on a dead tool call.
     pub fn drop_subagent(&mut self, subagent_id: &str) {
-        let owns = |request: &Request| request.subagent_id.as_deref() == Some(subagent_id);
+        let owns = |request: &Request| request.subagent_id() == Some(subagent_id);
         if self.queue.front().is_some_and(owns) {
             self.reset_entry();
         }
@@ -314,15 +361,42 @@ impl PermissionPrompt {
     }
 
     pub(crate) fn is_asking(&self, id: &str) -> bool {
-        self.queue.iter().any(|request| request.id == id)
+        self.queue.iter().any(|request| request.id() == id)
     }
 
     pub(crate) fn tool(&self) -> Option<&ToolKey> {
-        self.queue.front().map(|request| &request.tool)
+        self.queue.front().map(|request| &request.model.tool)
     }
 
     pub fn front_id(&self) -> Option<&str> {
-        self.queue.front().map(|request| request.id.as_str())
+        self.queue.front().map(Request::id)
+    }
+
+    pub fn front_revision(&self) -> Option<u64> {
+        self.queue
+            .front()
+            .map(|request| request.details().request_revision)
+    }
+
+    pub fn front_project_answers(&self) -> Option<ProjectAnswers> {
+        self.queue.front().map(|request| request.project_answers)
+    }
+
+    pub fn refresh_project_answers(&mut self, project_answers: ProjectAnswers) -> bool {
+        let Some(request) = self.queue.front_mut() else {
+            return false;
+        };
+        if request.project_answers == project_answers {
+            return false;
+        }
+        request.project_answers = project_answers;
+        request.model.details.project_answers = Some(project_answers.as_str().to_owned());
+        request.model.details.project_trusted = project_answers.is_trusted();
+        true
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        self.queue.len().saturating_sub(1)
     }
 
     pub fn expanded(&self) -> bool {
@@ -355,33 +429,55 @@ impl PermissionPrompt {
         cap.min(space.saturating_sub(1))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn view_request(
         &self,
         generation: u64,
         width: u16,
         available_rows: u16,
         layout_reason: PermissionViewReason,
+        layer_revision: u64,
+        permission_revision: u64,
+        theme_generation: u64,
     ) -> Option<PermissionPromptViewRequest> {
         let request = self.queue.front()?;
+        let details = request.details();
+        let (builtin_body, highlighted) = Self::builtin_body_for_view(request);
         Some(PermissionPromptViewRequest {
             generation,
-            tool: request.tool.to_string(),
-            tool_id: request.id.clone(),
-            input: request.input.clone(),
-            scopes: request.scopes.clone(),
-            allow_scopes: request.allow_scopes.clone(),
-            reason: request.reason.clone(),
-            subagent_id: request.subagent_id.clone(),
-            task_id: request.task_id.clone(),
-            session_id: request.session_id.clone(),
-            queued: self.queue.len().saturating_sub(1),
+            tool: request.model.tool.to_string(),
+            tool_id: request.model.id.clone(),
+            input: request.model.input.clone(),
+            scopes: request.model.scopes.clone(),
+            allow_scopes: details.allow_scopes.clone(),
+            reason: request.model.reason.clone(),
+            subagent_id: details.subagent_id.clone(),
+            task_id: details.task_id.clone(),
+            session_id: details.session_id.clone(),
+            queued: self.queue_depth(),
             project_answers: request.project_answers.as_str(),
             project_trusted: request.project_answers.is_trusted(),
+            scope_rules: details.scope_rules.clone(),
+            facts: details.facts.clone(),
+            bash: details.bash.clone(),
+            cause: details.cause.clone(),
+            causes: details.causes.clone(),
+            display: details.display.clone(),
+            preview: details.preview.clone(),
+            highlight: highlighted.then(|| PromptHighlight {
+                theme_generation,
+                lines: builtin_body.clone(),
+            }),
+            reason_is_content: details.reason_is_content,
+            request_revision: details.request_revision,
+            layer_revision,
+            permission_revision,
             width,
             available_rows,
             expanded: self.expanded,
             layout_reason,
-            builtin_body: Self::builtin_body(request),
+            theme_generation,
+            builtin_body,
         })
     }
 
@@ -390,8 +486,8 @@ impl PermissionPrompt {
         let request = self.queue.pop_front()?;
         self.reset_entry();
         Some(AnsweredRequest {
-            id: request.id,
-            subagent_id: request.subagent_id,
+            id: request.model.id,
+            subagent_id: request.model.details.subagent_id,
             answer,
         })
     }
@@ -458,15 +554,11 @@ impl PermissionPrompt {
                 None
             }
             KeyCode::PageDown => {
-                self.scroll = self
-                    .scroll
-                    .saturating_add(self.viewport_rows.max(1));
+                self.scroll = self.scroll.saturating_add(self.viewport_rows.max(1));
                 None
             }
             KeyCode::PageUp => {
-                self.scroll = self
-                    .scroll
-                    .saturating_sub(self.viewport_rows.max(1));
+                self.scroll = self.scroll.saturating_sub(self.viewport_rows.max(1));
                 None
             }
             KeyCode::Home => {
@@ -528,19 +620,70 @@ impl PermissionPrompt {
             style: SpanStyle::Named("foreground".into()),
         };
         let mut lines = Vec::new();
-        for (i, scope) in request.scopes.iter().enumerate() {
+        for (i, scope) in request.model.scopes.iter().enumerate() {
             let label_text = if i == 0 { "  scope " } else { "      + " };
             lines.push(SnapshotLine {
                 spans: vec![label(label_text), value(scope)],
             });
         }
-        for (i, allow) in request.allow_scopes.iter().enumerate() {
+        for (i, allow) in request.details().allow_scopes.iter().enumerate() {
             let label_text = if i == 0 { "  allow " } else { "      + " };
             lines.push(SnapshotLine {
                 spans: vec![label(label_text), value(allow)],
             });
         }
         lines
+    }
+
+    fn builtin_body_for_view(request: &Request) -> (Vec<SnapshotLine>, bool) {
+        let plain = Self::builtin_body(request);
+        if request.details().bash.is_none() || plain.is_empty() {
+            return (plain, false);
+        }
+        let bytes: usize = plain
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.text.len())
+            .sum();
+        if bytes > HIGHLIGHT_MAX_BYTES || plain.len() > HIGHLIGHT_MAX_LINES {
+            return (plain, false);
+        }
+        let mut highlighted = false;
+        let lines = plain
+            .into_iter()
+            .map(|line| SnapshotLine {
+                spans: line
+                    .spans
+                    .into_iter()
+                    .flat_map(|span| {
+                        let is_value =
+                            matches!(&span.style, SpanStyle::Named(name) if name == "foreground");
+                        if !is_value || span.text.is_empty() || span.text.contains('\n') {
+                            return vec![span];
+                        }
+                        let segments = maki_highlight::highlight_block("bash", &span.text);
+                        if segments.len() != 1 {
+                            return vec![span];
+                        }
+                        highlighted = true;
+                        segments[0]
+                            .iter()
+                            .map(|segment| SnapshotSpan {
+                                text: segment.text.clone(),
+                                style: SpanStyle::Inline(InlineStyle {
+                                    fg: Some(segment_color_to_span(segment.fg)),
+                                    bold: segment.bold,
+                                    italic: segment.italic,
+                                    underline: segment.underline,
+                                    ..Default::default()
+                                }),
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            })
+            .collect();
+        (lines, highlighted)
     }
 
     fn body_snapshot(&self, request: &Request) -> Vec<SnapshotLine> {
@@ -555,13 +698,13 @@ impl PermissionPrompt {
         let value_style = Style::new().fg(t.foreground);
 
         let mut tool_spans = vec![Span::raw("  "), Span::styled("tool  ", label_style)];
-        if request.subagent_id.is_some() {
+        if request.subagent_id().is_some() {
             tool_spans.push(Span::styled("[subtask] ", t.item_desc));
         }
-        tool_spans.push(Span::styled(request.tool.to_string(), value_style));
+        tool_spans.push(Span::styled(request.model.tool.to_string(), value_style));
 
         let mut lines = vec![Line::raw(""), Line::from(tool_spans)];
-        if let Some(reason) = &request.reason {
+        if let Some(reason) = &request.model.reason {
             lines.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled("why   ", label_style),
@@ -817,11 +960,18 @@ impl PermissionPrompt {
         let mut lines = self.build_top_chrome(request);
         let body = self.body_snapshot(request);
         lines.extend(body.iter().map(snapshot_line_to_line));
-        let show_toggle =
-            self.expanded || body.len() as u16 > COLLAPSED_BODY_ROWS;
+        let show_toggle = self.expanded || body.len() as u16 > COLLAPSED_BODY_ROWS;
         let (bottom, _) = self.build_bottom_chrome(request, show_toggle, false);
         lines.extend(bottom);
         lines
+    }
+}
+
+fn segment_color_to_span(color: maki_highlight::SegmentColor) -> SpanColor {
+    match color {
+        maki_highlight::SegmentColor::Rgb(rgb) => SpanColor::Rgb(rgb),
+        maki_highlight::SegmentColor::Ansi(index) => SpanColor::Ansi(index),
+        maki_highlight::SegmentColor::Default => SpanColor::Default(DefaultColor::Default),
     }
 }
 
@@ -869,8 +1019,10 @@ mod tests {
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use maki_agent::permissions::PermissionAnswer;
+    use maki_agent::types::{InlineStyle, SpanStyle};
     use maki_config::ToolKey;
     use maki_config::project::{TrustQuestion, TrustState};
+    use maki_lua::PermissionViewReason;
     use maki_storage::trusted_folders::CanonicalFolder;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1341,7 +1493,10 @@ mod tests {
         assert!(screen.contains("Cancel"), "{screen}");
         assert!(screen.contains("lines "), "{screen}");
         let caret = caret.unwrap();
-        assert!(caret.y >= 2, "caret must sit below the top chrome: {caret:?}");
+        assert!(
+            caret.y >= 2,
+            "caret must sit below the top chrome: {caret:?}"
+        );
     }
 
     #[test]
@@ -1351,5 +1506,135 @@ mod tests {
         for max_bottom in [4, 8, 12, 16] {
             assert!(prompt.height(RENDER_WIDTH, max_bottom) <= max_bottom);
         }
+    }
+
+    #[test]
+    fn view_request_projects_the_model_and_pre_highlights_the_default_body() {
+        use maki_agent::{
+            BashAnalysis, PermissionPromptDetails, PermissionPromptModel, PromptCause,
+            PromptCauseKind, PromptHighlight, PromptScopeRule, PromptToolFacts,
+        };
+
+        let cause = PromptCause::at_scope(PromptCauseKind::NoMatchingAllowRule, "echo hi");
+        let model = PermissionPromptModel::new(
+            "id".into(),
+            ToolKey::native("bash"),
+            serde_json::json!({"command": "echo hi", "description": "say hi"}),
+            vec!["echo hi".into()],
+            None,
+            PermissionPromptDetails {
+                allow_scopes: vec!["echo *".into()],
+                scope_rules: vec![PromptScopeRule {
+                    scope: "echo hi".into(),
+                    rule: Some("echo *".into()),
+                    cause: Some(cause.clone()),
+                    ..Default::default()
+                }],
+                facts: PromptToolFacts {
+                    description: Some("say hi".into()),
+                    ..Default::default()
+                },
+                bash: Some(BashAnalysis {
+                    steps: vec!["echo hi".into()],
+                    ..Default::default()
+                }),
+                cause: Some(cause),
+                session_id: "sess".into(),
+                reason_is_content: false,
+                ..Default::default()
+            },
+        );
+        let mut prompt = PermissionPrompt::new();
+        prompt.push_model(model.clone(), ProjectAnswers::Saved);
+        let theme_gen = maki_highlight::theme_generation();
+        let req = prompt
+            .view_request(1, 60, 8, PermissionViewReason::Open, 3, 4, theme_gen)
+            .expect("view request");
+        assert_eq!(req.tool, model.tool.to_string());
+        assert_eq!(req.tool_id, model.id);
+        assert_eq!(req.input, model.input);
+        assert_eq!(req.scopes, model.scopes);
+        assert_eq!(req.allow_scopes, ["echo *"]);
+        assert_eq!(req.session_id, "sess");
+        assert_eq!(req.layout_reason, PermissionViewReason::Open);
+        assert_eq!(req.layer_revision, 3);
+        assert_eq!(req.permission_revision, 4);
+        let highlight: PromptHighlight = req.highlight.clone().expect("highlight data");
+        assert_eq!(highlight.theme_generation, theme_gen);
+        assert_eq!(highlight.lines, req.builtin_body);
+        assert!(
+            req.builtin_body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| { matches!(&span.style, SpanStyle::Inline(InlineStyle { .. })) }),
+            "bash value spans carry host-highlighted inline styles"
+        );
+    }
+
+    #[test]
+    fn large_default_bodies_fall_back_to_plain_snapshots() {
+        use maki_agent::{BashAnalysis, PermissionPromptDetails, PermissionPromptModel};
+
+        let scopes: Vec<String> = (0..600).map(|i| format!("scope-{i:03}")).collect();
+        let model = PermissionPromptModel::new(
+            "id".into(),
+            ToolKey::native("bash"),
+            serde_json::json!({"command": "echo hi"}),
+            scopes,
+            None,
+            PermissionPromptDetails {
+                bash: Some(BashAnalysis {
+                    steps: vec!["echo hi".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let mut prompt = PermissionPrompt::new();
+        prompt.push_model(model, ProjectAnswers::Saved);
+        let req = prompt
+            .view_request(
+                1,
+                60,
+                8,
+                PermissionViewReason::Open,
+                0,
+                0,
+                maki_highlight::theme_generation(),
+            )
+            .expect("view request");
+        assert!(req.highlight.is_none());
+        assert!(
+            req.builtin_body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| !matches!(span.style, SpanStyle::Inline(_))),
+            "over budget bodies stay plain"
+        );
+    }
+
+    #[test]
+    fn refresh_project_answers_updates_the_front_request_once() {
+        let mut prompt = PermissionPrompt::new();
+        open_with(&mut prompt, ProjectAnswers::Saved);
+        assert!(prompt.refresh_project_answers(ProjectAnswers::SessionOnly));
+        assert!(!prompt.refresh_project_answers(ProjectAnswers::SessionOnly));
+        assert_eq!(
+            prompt.front_project_answers(),
+            Some(ProjectAnswers::SessionOnly)
+        );
+        let req = prompt
+            .view_request(
+                1,
+                60,
+                8,
+                PermissionViewReason::Open,
+                0,
+                0,
+                maki_highlight::theme_generation(),
+            )
+            .expect("view request");
+        assert_eq!(req.project_answers, "session_only");
+        assert!(!req.project_trusted);
     }
 }

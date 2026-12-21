@@ -177,7 +177,12 @@ keys answer or cancel the request.
 A plugin can replace the body's presentation through the
 [`ui.permission_prompt` slot](/docs/hooks/#permission-prompt-body). Decisions,
 answer keys, confirmations, deny editing and layout remain host-owned, and
-the slot only affects the TUI.
+the slot only affects the TUI. Prompt data carries a structured cause from
+the permission check, such as a missing allow rule, an outside-folder write,
+a held rule, a plugin escalation or a forced prompt. The cause is
+informational and never changes the decision. Layers without `session_read`
+receive structural metadata and the cause kind, while content fields stay
+redacted.
 
 The keys are the same in a folder you have not
 [trusted](/docs/folder-trust/#in-an-untrusted-folder), even one with no `.maki`

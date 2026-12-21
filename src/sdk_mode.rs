@@ -1937,6 +1937,7 @@ mod tests {
                 scopes: Vec::new(),
                 reason: None,
                 input: serde_json::Value::Null,
+                prompt: Default::default(),
             },
             subagent: None,
             run_id: 0,
