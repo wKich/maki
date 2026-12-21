@@ -16,6 +16,7 @@ mod key_lint;
 pub mod language;
 mod loader;
 mod pack;
+pub(crate) mod permission_preview;
 pub(crate) mod permission_view;
 pub(crate) mod plugin_permissions;
 mod runtime;

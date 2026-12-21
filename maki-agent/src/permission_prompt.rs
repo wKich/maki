@@ -7,14 +7,16 @@ use tree_sitter::{Node, Parser};
 
 use crate::types::{
     BashAnalysis, PermissionPromptDetails, PromptCause, PromptDiffBlock, PromptDisplay,
-    PromptEffectFacts, PromptLeadingCd, PromptOperator, PromptRange, PromptScopeRule,
-    PromptProjection, PromptTextRange, PromptToolFacts,
+    PromptEffectFacts, PromptHeredoc, PromptLeadingCd, PromptOperator, PromptProjection,
+    PromptRange, PromptRedirect, PromptScopeRule, PromptTextRange, PromptToolFacts,
 };
 
 pub const BASH_TOOL_NAME: &str = "bash";
 pub const DESCRIPTION_MAX_CHARS: usize = 120;
 pub const DESCRIPTION_TRUNCATION_MARKER: &str = "…";
 const MAX_FACT_TEXT_BYTES: usize = 4096;
+const MAX_FACT_CONTENT_BYTES: usize = 64 * 1024;
+const REDIRECT_OPS: [&str; 10] = ["<<-", "<<<", ">>", ">&", "<&", "<>", ">|", "<<", ">", "<"];
 const COMPLEX_NODE_KINDS: [&str; 4] = [
     "command_substitution",
     "process_substitution",
@@ -48,8 +50,7 @@ const DESTRUCTIVE_VERBS: [&str; 14] = [
 ];
 const FILE_WRITE_VERBS: [&str; 7] = ["tee", "touch", "mkdir", "cp", "install", "ln", "truncate"];
 const NETWORK_VERBS: [&str; 12] = [
-    "curl", "wget", "nc", "netcat", "ncat", "ssh", "scp", "sftp", "rsync", "ftp", "telnet",
-    "socat",
+    "curl", "wget", "nc", "netcat", "ncat", "ssh", "scp", "sftp", "rsync", "ftp", "telnet", "socat",
 ];
 const PRIVILEGED_VERBS: [&str; 5] = ["sudo", "doas", "su", "pkexec", "runuser"];
 const CD_FORBIDDEN_PLAIN: &str = "<>&|;$`()*?[]{}\\\"'";
@@ -232,11 +233,11 @@ pub fn normalize_description(raw: &str, excluded: &[&str]) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if excluded
-        .iter()
-        .map(|value| value.trim())
-        .any(|value| !value.is_empty() && value == trimmed)
-    {
+    if excluded.iter().any(|value| {
+        let value = value.trim();
+        !value.is_empty()
+            && (value == trimmed || split_safe_cd(value).is_some_and(|(_, tail)| tail == trimmed))
+    }) {
         return None;
     }
     let count = trimmed.chars().count();
@@ -405,6 +406,13 @@ fn extract_tool_facts(input: &Value) -> PromptToolFacts {
     } else if let Some(block) = diff_from_object(input, path.as_deref()) {
         diffs.push(block);
     }
+    let content = object
+        .and_then(|o| o.get("content"))
+        .and_then(Value::as_str)
+        .map(|s| truncate_text(s, MAX_FACT_CONTENT_BYTES));
+    let append = object
+        .and_then(|o| o.get("append"))
+        .and_then(Value::as_bool);
     PromptToolFacts {
         description,
         workdir,
@@ -413,6 +421,8 @@ fn extract_tool_facts(input: &Value) -> PromptToolFacts {
         paths,
         ranges,
         diffs,
+        content,
+        append,
     }
 }
 
@@ -454,9 +464,7 @@ pub fn split_safe_cd(command: &str) -> Option<(String, String)> {
         return None;
     }
     let after_cd = rest.trim_start_matches(char::is_whitespace);
-    let token_end = after_cd
-        .find(char::is_whitespace)
-        .unwrap_or(after_cd.len());
+    let token_end = after_cd.find(char::is_whitespace).unwrap_or(after_cd.len());
     let dir = &after_cd[..token_end];
     let is_drive = dir.len() >= 3
         && dir.as_bytes()[0].is_ascii_alphabetic()
@@ -489,10 +497,8 @@ pub fn analyze_bash(command: &str, forced: bool) -> BashAnalysis {
             steps: vec![command.trim().to_owned()],
             complex: true,
             forced,
-            leading_cd: split_safe_cd(command).map(|(workdir, tail)| PromptLeadingCd {
-                workdir,
-                tail,
-            }),
+            leading_cd: split_safe_cd(command)
+                .map(|(workdir, tail)| PromptLeadingCd { workdir, tail }),
             ..Default::default()
         };
         analysis.operators = scan_operators(command, &[]);
@@ -536,6 +542,33 @@ fn node_text<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
     node.utf8_text(source).unwrap_or("").trim()
 }
 
+fn child_text(node: Node<'_>, source: &[u8], kind: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| child.kind() == kind)
+        .map(|child| {
+            child
+                .utf8_text(source)
+                .unwrap_or("")
+                .trim_end_matches('\n')
+                .to_owned()
+        })
+}
+
+fn split_redirect(text: &str) -> (String, String) {
+    let trimmed = text.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && bytes[start].is_ascii_digit() {
+        start += 1;
+    }
+    let rest = &trimmed[start..];
+    let Some(op) = REDIRECT_OPS.iter().find(|op| rest.starts_with(**op)) else {
+        return (String::new(), trimmed.to_owned());
+    };
+    ((*op).to_owned(), rest[op.len()..].trim_start().to_owned())
+}
+
 fn collect_analysis(
     node: Node<'_>,
     source: &[u8],
@@ -561,7 +594,7 @@ fn collect_analysis(
         }
     }
     match kind {
-        "command_name" => {
+        "command_name" | "word" => {
             let word = node_text(node, source);
             if !word.is_empty() {
                 words.push(word.to_owned());
@@ -570,8 +603,22 @@ fn collect_analysis(
         HEREDOC_KIND => {
             let text = node_text(node, source);
             if !text.is_empty() {
+                let delimiter = child_text(node, source, "heredoc_start")
+                    .map(|text| text.trim().to_owned())
+                    .unwrap_or_default();
+                let body = child_text(node, source, "heredoc_body").unwrap_or_default();
                 analysis.heredocs.push(text.to_owned());
                 analysis.redirects.push(text.to_owned());
+                analysis.redirect_details.push(PromptRedirect {
+                    op: "<<".to_owned(),
+                    target: delimiter.clone(),
+                    text: text.to_owned(),
+                });
+                analysis.heredoc_details.push(PromptHeredoc {
+                    delimiter,
+                    body,
+                    text: text.to_owned(),
+                });
             }
         }
         kind if REDIRECT_KINDS.contains(&kind) => {
@@ -580,7 +627,13 @@ fn collect_analysis(
                 if kind != "herestring_redirect" && text.contains('>') {
                     *has_file_redirect = true;
                 }
+                let (op, target) = split_redirect(text);
                 analysis.redirects.push(text.to_owned());
+                analysis.redirect_details.push(PromptRedirect {
+                    op,
+                    target,
+                    text: text.to_owned(),
+                });
             }
         }
         PIPELINE_KIND => {
@@ -724,9 +777,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DESCRIPTION_MAX_CHARS, DESCRIPTION_TRUNCATION_MARKER, analyze_bash,
-        extract_tool_facts, fallback_description, normalize_description, split_safe_cd,
-        tool_facts_and_bash,
+        DESCRIPTION_MAX_CHARS, DESCRIPTION_TRUNCATION_MARKER, analyze_bash, extract_tool_facts,
+        fallback_description, normalize_description, split_safe_cd, tool_facts_and_bash,
     };
     use crate::types::PromptRange;
 
@@ -742,6 +794,30 @@ mod tests {
         assert!(analysis.pipelines.iter().any(|p| p.len() == 2));
         assert!(analysis.redirects.iter().any(|r| r.contains("> out.txt")));
         assert!(analysis.heredocs.iter().any(|h| h.contains("<<EOF")));
+    }
+
+    #[test]
+    fn bash_analysis_keeps_structured_redirects_heredocs_and_write_content() {
+        let analysis = analyze_bash("printf x > out.txt\ncat <<EOF\nbody\nEOF", false);
+        let redirect = analysis
+            .redirect_details
+            .iter()
+            .find(|r| r.op == ">")
+            .expect("file redirect details");
+        assert_eq!(redirect.target, "out.txt");
+        assert_eq!(redirect.text, "> out.txt");
+        let heredoc = &analysis.heredoc_details[0];
+        assert_eq!(heredoc.delimiter, "EOF");
+        assert_eq!(heredoc.body, "body");
+        assert!(heredoc.text.contains("<<EOF"));
+
+        let (facts, _) = tool_facts_and_bash(
+            &ToolKey::native("write"),
+            &json!({"path": "/tmp/a.txt", "content": "hello\n", "append": true}),
+            false,
+        );
+        assert_eq!(facts.content.as_deref(), Some("hello\n"));
+        assert_eq!(facts.append, Some(true));
     }
 
     #[test]
@@ -778,7 +854,10 @@ mod tests {
 
     #[test]
     fn bash_analysis_marks_network_substitution_and_loops() {
-        let analysis = analyze_bash("curl https://example.com && for f in a b; do echo $f; done && echo $(date)", false);
+        let analysis = analyze_bash(
+            "curl https://example.com && for f in a b; do echo $f; done && echo $(date)",
+            false,
+        );
         assert!(analysis.effects.network);
         assert!(analysis.effects.substitution);
         assert!(analysis.effects.loop_construct);
@@ -794,7 +873,8 @@ mod tests {
     fn safe_leading_cd_splits(input: &str, expected: Option<(&str, &str)>) {
         let got = split_safe_cd(input);
         assert_eq!(
-            got.as_ref().map(|(dir, tail)| (dir.as_str(), tail.as_str())),
+            got.as_ref()
+                .map(|(dir, tail)| (dir.as_str(), tail.as_str())),
             expected
         );
     }
@@ -820,7 +900,10 @@ mod tests {
 
     #[test]
     fn description_normalization_trims_rejects_and_caps() {
-        assert_eq!(normalize_description("  run tests  ", &[]).as_deref(), Some("run tests"));
+        assert_eq!(
+            normalize_description("  run tests  ", &[]).as_deref(),
+            Some("run tests")
+        );
         assert_eq!(normalize_description("   ", &[]), None);
         assert_eq!(normalize_description("cargo test", &["cargo test"]), None);
         assert_eq!(normalize_description("ls", &["cd /tmp && ls"]), None);
@@ -876,17 +959,21 @@ mod tests {
         assert!(validated.effective_command.unwrap().len() <= super::PROJECTION_MAX_COMMAND_BYTES);
         assert!(validated.workdir.unwrap().len() <= super::PROJECTION_MAX_WORKDIR_BYTES);
         assert!(validated.description.unwrap().len() <= super::PROJECTION_MAX_DESCRIPTION_BYTES);
-        assert_eq!(validated.metadata.len(), super::PROJECTION_MAX_METADATA_ENTRIES);
-        assert!(validated
-            .metadata
-            .values()
-            .all(|v| v.len() <= super::PROJECTION_MAX_METADATA_VALUE_BYTES));
+        assert_eq!(
+            validated.metadata.len(),
+            super::PROJECTION_MAX_METADATA_ENTRIES
+        );
+        assert!(
+            validated
+                .metadata
+                .values()
+                .all(|v| v.len() <= super::PROJECTION_MAX_METADATA_VALUE_BYTES)
+        );
     }
 
     #[test]
     fn projection_serde_tolerates_old_payloads_and_unknown_keys() {
-        let old: crate::types::PermissionPromptDetails =
-            serde_json::from_value(json!({})).unwrap();
+        let old: crate::types::PermissionPromptDetails = serde_json::from_value(json!({})).unwrap();
         assert!(old.display.is_none());
         let with_display: crate::types::PermissionPromptDetails = serde_json::from_value(json!({
             "display": {

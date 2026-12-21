@@ -702,21 +702,63 @@ that actually ran and never changes a decision or a recorded rule. `reason`
 appears when its text is not content, or for layers with `session_read`.
 
 With `session_read`, `req` also carries the content fields: `input`, `scopes`,
-`allow_scopes`, `scope_rules`, normalized tool `facts` (`description`,
-`workdir`, `timeout`, `background`, `paths`, `ranges`, `diffs`), structured
-`bash` analysis (`steps`, `pipelines`, `redirects`, `heredocs`, `complex`,
-`forced`), display-only `display` metadata (`effective_command` as
-`{ text, spans, display_only = true }` when present, plus optional `workdir`,
-`description`, `rewritten` and `metadata`), `preview` (`lines`, `language`,
-`highlighted`), `highlight` (`theme_generation`, `lines`), and each cause's
-`scope` and `detail`. The `effective_command` spans are host-highlighted,
-`display_only` is always true, and `input`, `scopes` and `scope_rules` still
-describe the authorized call. Without
-`session_read` every content field is withheld, `redacted` is `true`, and maki
-warns once for that plugin. A layer set under a ceiling that lacks
-`session_read` stays redacted even when the plugin's own grants include it.
-The normalized facts and bash analysis are built once outside the TUI, so
-layers and the built-in body read the same model.
+`allow_scopes`, aligned `scope_rules` (`{ scope, rule, matched_rule, held_rule,
+cause }` per scope, with `rule` naming the generalized rule the prompt would
+record), normalized tool fields flat on `req` (`description`, `workdir`,
+`timeout`, `background`, `paths`, `ranges` as `{ start_line, end_line }`, and
+`diff_blocks` as `{ path?, before, after, start_line? }`), plus `facts` with
+the older nested shape. Structured `bash` analysis carries `steps`
+(`{ command, argv? }`), `pipelines`, `redirects` (`{ op, target, text }`),
+`heredocs` (`{ delimiter, body, text }`), `complexity` (`"simple"` or
+`"complex"`) and `force`. Display-only `display` metadata carries optional
+`effective_command` as `{ text, spans, display_only = true }`, plus optional
+`workdir`, `description`, `timeout`, `background`, `rewritten` and `metadata`.
+`default_body` is the host-highlighted built-in body as buf-compatible lines,
+the same body `prev(req, ctx)` returns for a fully permitted chain. `highlight`
+carries `{ theme_generation, lines }`, and each cause carries `scope` and
+`detail`. The `effective_command` spans are host-highlighted, `display_only` is
+always true, and `input`, `scopes` and `scope_rules` still describe the
+authorized call. Without `session_read` every content field is withheld,
+`redacted` is `true`, and maki warns once for that plugin. A layer set under a
+ceiling that lacks `session_read` stays redacted even when the plugin's own
+grants include it. The normalized fields and bash analysis are built once
+outside the TUI, so layers and the built-in body read the same model.
+
+For `edit`, `write` and `read` prompts, a permitted layer also receives
+`preview = { kind, path, snapshot = true, truncated, lines, hunks?, context? }`.
+Edit and write previews include `hunks` and diff lines. Read previews include
+`lines` with line numbers and `context = { start_line, end_line, total_lines }`.
+`lines` are pre-styled buf-compatible lines ready for `buf:lines`. The host
+reads the file on a blocking thread before the callback runs and caches the
+result per prompt request, so resize, expand, collapse and theme requests reuse
+the same snapshot. A new prompt or changed input reads again. The preview is a
+point-in-time snapshot, labelled with `snapshot = true`, and can be stale if
+the file changes before the tool runs. It is display-only and never used for
+scopes, rules, decisions or validation. A missing file (except a new write),
+read error, non-UTF-8 file or timeout omits `preview`. Oversized content sets
+`truncated = true` and keeps a bounded prefix. Redacted-only chains and prompts
+with no layer do not read files.
+
+A view callback never awaits filesystem reads or highlighting. Calling async
+helpers such as `maki.fs.read` or `maki.ui.highlight` yields and falls back to
+the built-in body. Use `maki.ui.diff(before, after, opts?)` for synchronous
+diff lines with named diff styles, line-number gutters and bounded output.
+Compose `req.default_body`, `req.display.effective_command.spans`,
+`req.preview.lines` and `maki.ui.diff` results without waiting:
+
+```lua
+maki.api.set_slot("ui.permission_prompt", function(prev, req, ctx)
+  if req.redacted then
+    return prev(req, ctx)
+  end
+  local body = maki.ui.buf({ scratch = true })
+  body:lines(req.default_body)
+  if req.preview then
+    body:lines(req.preview.lines)
+  end
+  return body
+end)
+```
 
 Redaction is per layer and attenuates inward. An inner layer and the default
 `prev` run under the intersection of their own grants and ceiling with every
@@ -745,25 +787,29 @@ A layer may create a `Buf` with `maki.ui.buf()` with or without
 `scratch = true`. Inside a view every created buffer is temporary: a
 non-scratch buffer does not claim the live tool output slot, and the host
 snapshots the returned body at the reply boundary, so later mutations do not
-change the display. Click and change handlers registered with `buf:on` stay on
-the temporary buffer. Host commands called from the view, including UI
-actions, keymap and tool changes, window changes and input edits, are ignored
-or rejected with a log. Temporary buffers and their tracked handlers are
-released when the request scope ends.
+change the display. Only the body lines are taken from a reply. Extra reply
+fields and `buf:on` click or change handlers are ignored and never reach the
+host. Host commands called from the view, including UI actions, keymap and
+tool changes, window changes and input edits, are ignored or rejected with a
+log. Temporary buffers and their tracked handlers are released when the
+request scope ends, so repeated views leave no buffers behind.
 
 The host pre-highlights the default body with the shared highlight block cache
-and current theme generation. A synchronous layer receives prepared highlight
-data and never calls async `maki.ui.highlight`. A default body over the host
-budget of 64 KiB or 512 lines falls back to plain snapshots.
+and current theme generation. `prev` and `req.default_body` carry the same
+prepared lines. A synchronous layer never calls async `maki.ui.highlight`. A
+default body over the host budget of 64 KiB or 512 lines falls back to plain
+snapshots.
 
 The callback runs synchronously on the Lua thread and must not await. The
-chain shares one 500 ms deadline. A throw, invalid return (a non-`Buf`, a
+chain shares one 500 ms deadline. Returning nothing or `nil` defers to the next
+inner layer. `prev` runs the rest of the chain once and throws on a second call
+or a call after the layer returns. A throw, invalid return (a non-`Buf`, a
 table without a `body`, or a function), a yielding call or deadline expiry
 falls back to the built-in body for that request. Each failure is logged with
 the slot, plugin, error, request id, generation, layout reason, width and rows.
 When the shared deadline abandons the chain, the log names the active layer.
-Repeated failures are logged for every failed generation and do not disable
-the layer for later requests. The prompt stays open and answerable.
+Repeated failures are logged for every new view request and do not disable or
+unload the layer. The prompt stays open and answerable.
 
 Requests are coalesced once per frame. While a reply is in flight the prompt
 keeps the built-in body or the last valid body for the same request. Scroll

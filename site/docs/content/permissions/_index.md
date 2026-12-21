@@ -204,12 +204,23 @@ do not widen it are hidden, each scope shows the rule it generalizes to, and
 broad rules such as `npm *`, MCP wildcards and `src/**` carry a `[broad]` flag.
 These labels are advisory and never change a decision.
 
-File previews are built from normalized input without reading files. Edits show
-input snippet diffs with `-` and `+` markers, `edit_lines` shows its line range,
-`write` labels append or replace intent when the input states it, `read` shows
-its path and range, MCP calls show pretty key/value arguments, `webfetch` shows
-URL, method and format, and unknown tools fall back to bounded pretty JSON.
-Snippets are input text, not file context.
+Built-in file previews are built from normalized input without reading files.
+Edits show input snippet diffs with `-` and `+` markers, `edit_lines` shows its
+line range, `write` labels append or replace intent when the input states it,
+`read` shows its path and range, MCP calls show pretty key/value arguments,
+`webfetch` shows URL, method and format, and unknown tools fall back to bounded
+pretty JSON. Snippets are input text, not file context.
+
+Plugin views on `ui.permission_prompt` can also receive a host-read `preview`
+for `edit`, `write` and `read` prompts when the layer holds `session_read`.
+That preview is a bounded, cached snapshot read before the callback runs. It is
+marked `snapshot = true`, so it can be stale if the file changes before the
+tool runs. Scopes, rules, decisions and validation always use the real tool
+call. A missing file (except a new write), read error, non-UTF-8 content or
+timeout omits the preview. Oversized content is truncated and marked
+`truncated = true`. Callbacks cannot await filesystem reads or highlighting.
+`maki.ui.diff` renders diff lines synchronously, while `req.default_body`,
+display spans and preview lines arrive pre-highlighted.
 
 Effect hints describe syntax observed in the command, such as destructive
 verbs, redirects or file writes, network tools, privilege elevation,

@@ -28,6 +28,7 @@ use crate::key::Key;
 use crate::plugin_permissions::{PluginReach, SENDS_PROMPT, require};
 pub(crate) mod blit;
 pub(crate) mod buf;
+pub(crate) mod diff;
 pub(crate) mod marks;
 pub(crate) mod syntax;
 pub(crate) mod win;
@@ -386,6 +387,11 @@ fn theme_style(lua: &Lua, name: String) -> LuaResult<mlua::Value> {
 /// color. Pass the span straight to `buf:line` and it resolves correctly in
 /// every case.
 ///
+/// This call is asynchronous and may yield. It cannot be used in a synchronous
+/// `ui.permission_prompt` view callback, where calling it yields and falls back
+/// to the built-in body. View callbacks receive pre-highlighted spans in `req`
+/// instead.
+///
 /// @param code string Source text to highlight.
 /// @param lang string Language identifier, e.g. "rust", "python".
 /// @param opts table? Options. Fields:
@@ -415,6 +421,72 @@ async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) ->
     })
     .await;
     segments_to_lua_lines(&lua, &segments)
+}
+
+/// Renders a before/after text diff into styled lines ready for
+/// `buf:lines()`. Uses the core diff hunks and named theme styles
+/// (`diff_old`, `diff_new`, `diff_old_emphasis`, `diff_new_emphasis`,
+/// `diff_old_sign`, `diff_new_sign`, `diff_line_nr`, `diff_old_line_nr` and
+/// `diff_new_line_nr`), so theme changes repaint without recomputing.
+///
+/// Runs synchronously and never yields. View callbacks on
+/// `ui.permission_prompt` can call it directly. Line numbers are shown by
+/// default on unchanged and removed lines, with a blank gutter and `+` on
+/// added lines. Hunks are separated by a dim `...` line.
+///
+/// Inputs over 64 KiB return `nil, err`. `max_lines` truncates the result and
+/// appends one dim omission line. Passing an unknown option or a value of the
+/// wrong type throws.
+///
+/// @param before string Original text.
+/// @param after string New text.
+/// @param opts table? Options. Fields:
+///   - line_numbers (boolean): show line-number gutters. Default true.
+///   - max_lines (integer): cap emitted lines, clamped to 1..=1000. Default 200.
+/// @return (table?, string?) `buf:line`-compatible lines, or nil plus an error message.
+/// @example
+/// local body = maki.ui.buf({ scratch = true })
+/// body:lines(maki.ui.diff("old\n", "new\n"))
+#[lua_fn]
+fn diff(lua: &Lua, before: String, after: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
+    const OPTIONS: &[&str] = &["line_numbers", "max_lines"];
+    if let Some(opts) = &opts {
+        reject_unknown_fields(opts, OPTIONS, "diff")?;
+    }
+    let line_numbers = match opts
+        .as_ref()
+        .map(|opts| opts.get::<mlua::Value>("line_numbers"))
+        .transpose()?
+    {
+        None | Some(mlua::Value::Nil) => true,
+        Some(value) if value.is_null() => true,
+        Some(mlua::Value::Boolean(value)) => value,
+        Some(_) => {
+            return Err(mlua::Error::runtime("diff: line_numbers must be a boolean"));
+        }
+    };
+    let max_lines = opts
+        .as_ref()
+        .map(|opts| opts.opt::<i64>("max_lines"))
+        .transpose()
+        .map_err(|error| {
+            mlua::Error::runtime(format!("diff: max_lines must be an integer: {error}"))
+        })?
+        .flatten()
+        .unwrap_or(diff::DIFF_DEFAULT_MAX_LINES as i64)
+        .clamp(1, diff::DIFF_HARD_MAX_LINES as i64) as usize;
+    if before.len() > diff::DIFF_MAX_INPUT_BYTES || after.len() > diff::DIFF_MAX_INPUT_BYTES {
+        return Ok(err_pair(format!(
+            "diff: input exceeds {} bytes",
+            diff::DIFF_MAX_INPUT_BYTES
+        )));
+    }
+    let (lines, _) = diff::render_diff_lines(&before, &after, line_numbers, max_lines);
+    let out = lua.create_table_with_capacity(lines.len(), 0)?;
+    for (index, line) in lines.iter().enumerate() {
+        out.raw_set(index + 1, buf::line_to_lua(lua, line)?)?;
+    }
+    Ok((Some(out), None))
 }
 
 /// Renders Markdown into styled lines ready to display in a buffer.
@@ -1727,21 +1799,54 @@ lua_table! {
     /// `{ kind }`, one of `"no_matching_allow_rule"`, `"outside_cwd"`,
     /// `"rule_held_or_escaped"`, `"plugin_escalation"` or
     /// `"forced_or_complex_construct"`. `reason` appears when the request
-    /// reason is not content, or with `session_read`. With `session_read` the
-    /// request also carries content fields: `input`, `scopes`, `allow_scopes`,
-    /// `scope_rules` (each `{ scope, rule, matched_rule, held_rule, cause }`),
-    /// `facts` (`description`, `workdir`, `timeout`, `background`, `paths`,
-    /// `ranges`, `diffs`), `bash` (`steps`, `pipelines`, `redirects`,
-    /// `heredocs`, `complex`, `forced`), `display` (`effective_command` as
-    /// `{ text, spans, display_only = true }` when present, plus optional
-    /// `workdir`, `description`, `rewritten` and `metadata`), `preview`
-    /// (`lines`, `language`, `highlighted`), `highlight` (`theme_generation`,
-    /// `lines`), `reason`, and each cause's `scope` and `detail`. The
-    /// `effective_command` spans are host-highlighted and `display_only` is
-    /// always true, while `input`, `scopes` and `scope_rules` still describe
-    /// the authorized call. Without `session_read` every content field is
+    /// reason is not content, or with `session_read`.
+    ///
+    /// With `session_read` the request also carries content fields:
+    /// `input`, `scopes`, `allow_scopes`, `scope_rules` (one
+    /// `{ scope, rule, matched_rule, held_rule, cause }` entry per scope in
+    /// the same order, with `rule` naming the generalized rule the prompt
+    /// would record), normalized tool fields flat on `req` (`description`,
+    /// `workdir`, `timeout`, `background`, `paths`, `ranges` as
+    /// `{ start_line, end_line }`, and `diff_blocks` as
+    /// `{ path?, before, after, start_line? }`), and `facts` with the same
+    /// values in their older shape. `bash` appears for bash prompts with
+    /// `steps` (`{ command, argv? }`), `pipelines`, `redirects`
+    /// (`{ op, target, text }`), `heredocs` (`{ delimiter, body, text }`),
+    /// `complexity` (`"simple"` or `"complex"`) and `force` (boolean).
+    /// `display` carries optional `effective_command` as
+    /// `{ text, spans, display_only = true }`, plus optional `workdir`,
+    /// `description`, `timeout`, `background`, `rewritten` and `metadata`.
+    /// `default_body` is the host-highlighted built-in body as buf-compatible
+    /// lines, the same body `prev(req, ctx)` returns for a fully permitted
+    /// chain. `highlight` carries `{ theme_generation, lines }`, `reason`
+    /// appears with content, and each cause carries `scope` and `detail`.
+    ///
+    /// The `effective_command` spans are host-highlighted and `display_only`
+    /// is always true. `input`, `scopes` and `scope_rules` still describe the
+    /// authorized call. Without `session_read` every content field is
     /// withheld, `redacted` is `true`, and maki warns once for that plugin.
     /// Structural metadata and cause kinds remain available either way.
+    ///
+    /// For `edit`, `write` and `read` prompts, a permitted layer also receives
+    /// `preview`: `{ kind, path, snapshot = true, truncated, lines }` with
+    /// `hunks` for edit and write or `context = { start_line, end_line,
+    /// total_lines }` for read. It is a bounded point-in-time snapshot read on
+    /// a blocking thread before the callback runs. `lines` are pre-styled
+    /// buf-compatible lines ready for `buf:lines`. The snapshot is display-only
+    /// and can be stale if the file changes before the tool runs. Scopes,
+    /// rules, decisions and validation always use the real tool call. A
+    /// missing file (except a new write), read error, non-UTF-8 file or timeout
+    /// omits `preview`. Oversized content sets `truncated = true`. Previews are
+    /// cached per prompt request across resize, expand, collapse and theme
+    /// changes, and recomputed for a new prompt. Redacted-only chains and
+    /// prompts with no layer do not read files.
+    ///
+    /// A view callback never awaits filesystem reads or highlighting. Calling
+    /// async helpers such as `maki.fs.read` or `maki.ui.highlight` yields and
+    /// falls back to the built-in body. Use `maki.ui.diff` for synchronous
+    /// before/after diffs, and compose `req.default_body`,
+    /// `req.display.effective_command.spans`, `req.preview.lines` and
+    /// `maki.ui.diff` results without waiting.
     ///
     /// Redaction is per layer and attenuates inward: an inner layer and the
     /// default `prev` run under the intersection of their own grants and
@@ -1749,7 +1854,8 @@ lua_table! {
     /// outer layer wrapping a privileged inner layer never receives content
     /// through `prev`. A privileged outer layer still sees its own request
     /// content, while a body returned through `prev` stays limited by the
-    /// layers that produced it.
+    /// layers that produced it. Previews are attached only to permitted
+    /// layers.
     ///
     /// `ctx` carries `width` (body columns), `available_rows`, `expanded`,
     /// `reason` (`"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`)
@@ -1761,28 +1867,32 @@ lua_table! {
     /// View buffers are temporary: a non-scratch buffer does not claim the live
     /// tool output slot, and the returned body is converted to an immutable
     /// snapshot at the reply boundary, so later mutations do not change what
-    /// renders. Click and change handlers registered with `buf:on` stay on the
-    /// temporary buffer. Host commands called from the view, such as UI
-    /// actions, keymap or tool changes, window changes and input edits, are
-    /// ignored or rejected with a log. Temporary buffers and their tracked
-    /// handlers are released when the request scope ends.
+    /// renders. Only the body lines are taken from a reply. Extra fields and
+    /// `buf:on` click or change handlers are ignored and never reach the host.
+    /// Host commands called from the view, such as UI actions, keymap or tool
+    /// changes, window changes and input edits, are ignored or rejected with a
+    /// log. Temporary buffers and their tracked handlers are released when the
+    /// request scope ends, so repeated views leave no buffers behind.
     ///
     /// The host pre-highlights the default body with the shared block cache and
     /// current theme generation, so synchronous layers receive prepared
-    /// highlight data and never call async `maki.ui.highlight`. A default body
+    /// highlight data and never call async `maki.ui.highlight`. `prev` and
+    /// `req.default_body` carry the same pre-highlighted lines. A default body
     /// over the host budget (64 KiB or 512 lines) falls back to plain
     /// snapshots.
     ///
     /// The chain runs synchronously on the Lua thread and must not await. It
-    /// has one shared 500 ms deadline. A throw, invalid return (a non-`Buf`, a
-    /// table without a `body`, or a function), yield or deadline expiry falls
-    /// back to the built-in body for that request. Each failure is logged with
-    /// slot, plugin, error, request id, generation, layout reason, width and
-    /// rows. When the shared deadline abandons the chain, the log names the
-    /// active layer. Repeated failures are logged per generation and do not
-    /// disable the layer for later requests. The prompt stays open and
-    /// answerable. Layering costs no permission. Only content fields need
-    /// `session_read`.
+    /// has one shared 500 ms deadline. Returning nothing or `nil` defers to the
+    /// next inner layer. `prev` runs the rest of the chain exactly once, and a
+    /// second call or a call after the layer returns throws. A throw, invalid
+    /// return (a non-`Buf`, a table without a `body`, or a function), yield or
+    /// deadline expiry falls back to the built-in body for that request. Each
+    /// failure is logged with slot, plugin, error, request id, generation,
+    /// layout reason, width and rows. When the shared deadline abandons the
+    /// chain, the log names the active layer. Repeated failures are logged for
+    /// every new view request and do not disable or unload the layer. The
+    /// prompt stays open and answerable. Layering costs no permission. Only
+    /// content fields need `session_read`.
     ///
     /// ```lua
     /// maki.api.set_slot("ui.permission_prompt", function(prev, req, ctx)
@@ -1796,7 +1906,7 @@ lua_table! {
     /// end)
     /// ```
     extend "maki.ui" => pub(crate) fn add_ui_fns(), DOCS [
-        buf, theme_color, theme_style, highlight, markdown, humantime, terminal_size,
+        buf, theme_color, theme_style, highlight, diff, markdown, humantime, terminal_size,
         display_width, truncate_text,
         manual set_mode, manual set_cursor_shape, manual flash, manual action, manual open_editor, manual open_win, manual set_status_hint,
         manual set_window_title, manual input, manual input_rules, manual input_decorate,
@@ -3315,5 +3425,139 @@ mod tests {
         let mut granted = PluginPermissions::denied();
         granted.set(perm, true);
         assert_eq!(run(&granted).await, Ok(Some(true)));
+    }
+
+    fn diff_lines(lua: &Lua, script: &str) -> Table {
+        lua.load(script).eval().unwrap()
+    }
+
+    #[test]
+    fn diff_returns_lines_with_named_diff_styles_and_gutters() {
+        let lua = lua_with_ui(None);
+        let lines = diff_lines(&lua, r#"return ui.diff("keep\nold\n", "keep\nnew\n")"#);
+        assert_eq!(lines.raw_len(), 3, "unchanged, removed, added");
+        let unchanged: Table = lines.get(1).unwrap();
+        assert_eq!(span_text(&unchanged, 1), "1 ");
+        assert_eq!(span_style(&unchanged, 1), "diff_line_nr");
+        assert_eq!(span_text(&unchanged, 3), "keep");
+
+        let removed: Table = lines.get(2).unwrap();
+        assert_eq!(span_text(&removed, 1), "2 ");
+        assert_eq!(span_style(&removed, 1), "diff_old_line_nr");
+        assert_eq!(span_text(&removed, 2), "- ");
+        assert_eq!(span_style(&removed, 2), "diff_old_sign");
+        let removed_style = span_style(&removed, 3);
+        assert!(
+            removed_style == "diff_old" || removed_style == "diff_old_emphasis",
+            "unexpected removed style: {removed_style}"
+        );
+
+        let added: Table = lines.get(3).unwrap();
+        assert_eq!(span_text(&added, 1), "  ");
+        assert_eq!(span_style(&added, 1), "diff_new_line_nr");
+        assert_eq!(span_text(&added, 2), "+ ");
+        assert_eq!(span_style(&added, 2), "diff_new_sign");
+        let added_style = span_style(&added, 3);
+        assert!(
+            added_style == "diff_new" || added_style == "diff_new_emphasis",
+            "unexpected added style: {added_style}"
+        );
+    }
+
+    #[test]
+    fn diff_line_numbers_option_omits_the_gutter() {
+        let lua = lua_with_ui(None);
+        let lines = diff_lines(
+            &lua,
+            r#"return ui.diff("keep\nold\n", "keep\nnew\n", { line_numbers = false })"#,
+        );
+        let unchanged: Table = lines.get(1).unwrap();
+        assert_eq!(span_text(&unchanged, 1), "keep");
+        let removed: Table = lines.get(2).unwrap();
+        assert_eq!(span_text(&removed, 1), "- ");
+        assert_eq!(span_style(&removed, 1), "diff_old_sign");
+    }
+
+    #[test]
+    fn diff_truncates_to_max_lines_and_appends_one_dim_omission() {
+        let lua = lua_with_ui(None);
+        let before = r"a\nb\nc\nd\ne\n";
+        let after = r"a\nB\nC\nD\nE\n";
+        let lines = diff_lines(
+            &lua,
+            &format!(r#"return ui.diff("{before}", "{after}", {{ max_lines = 3 }})"#),
+        );
+        assert_eq!(lines.raw_len(), 3);
+        let last: Table = lines.get(3).unwrap();
+        assert_eq!(last.raw_len(), 1);
+        assert_eq!(span_style(&last, 1), "tool_dim");
+        assert!(span_text(&last, 1).contains("more lines"));
+
+        let clamped = diff_lines(
+            &lua,
+            &format!(r#"return ui.diff("{before}", "{after}", {{ max_lines = 0 }})"#),
+        );
+        assert_eq!(clamped.raw_len(), 1);
+        let last: Table = clamped.get(1).unwrap();
+        assert_eq!(span_style(&last, 1), "tool_dim");
+    }
+
+    #[test]
+    fn diff_no_change_is_empty_and_large_input_returns_error_pair() {
+        let lua = lua_with_ui(None);
+        let lines = diff_lines(&lua, r#"return ui.diff("same\n", "same\n")"#);
+        assert_eq!(lines.raw_len(), 0);
+
+        let big = "x".repeat(diff::DIFF_MAX_INPUT_BYTES + 1);
+        let (lines, err): (Option<Table>, Option<String>) = lua
+            .load(format!(r#"return ui.diff("{big}", "small")"#))
+            .eval()
+            .unwrap();
+        assert!(lines.is_none());
+        assert!(err.is_some());
+    }
+
+    #[test]
+    fn diff_rejects_unknown_options_and_wrong_option_types() {
+        let lua = lua_with_ui(None);
+        let unknown = lua
+            .load(r#"return ui.diff("a", "b", { nope = true })"#)
+            .eval::<Table>()
+            .unwrap_err();
+        assert!(unknown.to_string().contains("nope"), "{unknown}");
+
+        let wrong = lua
+            .load(r#"return ui.diff("a", "b", { line_numbers = "yes" })"#)
+            .eval::<Table>()
+            .unwrap_err();
+        assert!(
+            wrong.to_string().contains("line_numbers") || wrong.to_string().contains("boolean"),
+            "{wrong}"
+        );
+
+        let wrong_max = lua
+            .load(r#"return ui.diff("a", "b", { max_lines = "nope" })"#)
+            .eval::<Table>()
+            .unwrap_err();
+        assert!(wrong_max.to_string().contains("max_lines"), "{wrong_max}");
+    }
+
+    #[test]
+    fn diff_lines_feed_buf_lines() {
+        let lua = lua_with_ui(None);
+        lua.set_app_data(crate::api::ui::buf::BufferStore::new());
+        let scope = crate::runtime::TaskScope::detached(&lua);
+        let _active = scope.enter();
+        let lines: Table = lua
+            .load(
+                r#"
+                local b = ui.buf({ scratch = true })
+                b:lines(ui.diff("old\n", "new\n"))
+                return b:get_lines()
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(lines.raw_len(), 2);
     }
 }

@@ -1076,6 +1076,29 @@ mod tests {
         let changes: i64 = lua.globals().get("changes").unwrap();
         assert_eq!(changes, 4);
     }
+
+    #[test]
+    fn buf_from_reply_takes_only_the_body_and_ignores_extra_fields() {
+        let lua = test_lua();
+        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let direct_buf = Arc::clone(&handle.buf);
+        let ud = lua.create_userdata(handle).unwrap();
+        let direct = buf_from_reply(&LuaValue::UserData(ud.clone())).unwrap();
+        assert!(Arc::ptr_eq(&direct, &direct_buf));
+
+        let reply = lua.create_table().unwrap();
+        reply.raw_set("body", ud).unwrap();
+        reply
+            .raw_set("handlers", lua.create_function(|_, ()| Ok(())).unwrap())
+            .unwrap();
+        reply.raw_set("command", "file_picker").unwrap();
+        let from_table = buf_from_reply(&LuaValue::Table(reply)).unwrap();
+        assert!(Arc::ptr_eq(&from_table, &direct_buf));
+
+        let no_body = lua.create_table().unwrap();
+        assert!(buf_from_reply(&LuaValue::Table(no_body)).is_none());
+        assert!(buf_from_reply(&LuaValue::Boolean(true)).is_none());
+    }
 }
 
 #[cfg(test)]

@@ -216,6 +216,7 @@ declare maki: {
     theme_color: @checked (name: string) -> (string?),
     theme_style: @checked (name: string) -> (any),
     highlight: @checked (code: string, lang: string, opts: any) -> (any),
+    diff: @checked (before: string, after: string, opts: any) -> (any, string?),
     markdown: @checked (text: string, width: number) -> (any),
     humantime: @checked (secs: number) -> (string),
     terminal_size: @checked () -> (any),

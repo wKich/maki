@@ -19,21 +19,21 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
+use maki_agent::diff::{DiffHunk, DiffLine};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
-use maki_agent::types::{DefaultColor, InlineStyle};
 use maki_agent::tools::hook::Verdict;
 use maki_agent::tools::schema::{ParamSchema, validate};
 use maki_agent::tools::{
     HeaderResult, MovedCall, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry,
     ToolSource,
 };
+use maki_agent::types::{DefaultColor, InlineStyle};
 use maki_agent::{
     AgentSeed, BashAnalysis, BufferSnapshot, CallScope, Cutter, PromptCause, PromptDisplay,
     PromptHighlight, PromptPreview, PromptProjection, PromptScopeRule, PromptToolFacts,
-    SessionEndReason,
-    SessionMailbox, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, TaskHome,
-    UiWaker, receipt_tag,
+    SessionEndReason, SessionMailbox, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle,
+    TaskHome, UiWaker, receipt_tag,
 };
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
 use mlua::{Function, Lua, MaybeSend, MultiValue, RegistryKey, Table, Value as LuaValue, ffi};
@@ -107,6 +107,7 @@ use crate::key_lint::KeyLint;
 use crate::language::{self, PackProvider, Provider};
 use crate::loader::{BundledPlugin, EventHandle, bundled_plugin, lib_plugin};
 use crate::pack::Interaction;
+use crate::permission_preview::{self, PreviewContext, PreviewKey, PreviewSnapshot};
 use crate::permission_view::{
     PERMISSION_PROMPT_VIEW_SLOT, PermissionPromptBody, PermissionPromptViewRequest,
 };
@@ -204,6 +205,9 @@ pub const PLAN_FORM_SLOT_DEADLINE: Duration = Duration::from_secs(5);
 /// paints while the user is waiting to answer, so the callback must be quick
 /// and synchronous; past this the host keeps its built-in body.
 pub const PERMISSION_PROMPT_VIEW_DEADLINE: Duration = Duration::from_millis(500);
+/// Slice of the view budget preview reads may use before they are omitted, so
+/// a slow filesystem cannot starve the synchronous Lua chain.
+const PREVIEW_PRECOMPUTE_DEADLINE: Duration = Duration::from_millis(250);
 /// What layering either `ui.plan_form*` chain costs. A layer decides what the
 /// menu says and what pressing Enter on a row does, up to a build-mode turn
 /// with every tool behind it, and it can keep a built-in row's wording while
@@ -4960,7 +4964,12 @@ async fn compute_projection(
 ) -> Option<PromptProjection> {
     let func = {
         let plugins_ref = plugins.borrow();
-        let key = plugins_ref.get(plugin)?.tools.get(tool)?.permission_display.as_ref()?;
+        let key = plugins_ref
+            .get(plugin)?
+            .tools
+            .get(tool)?
+            .permission_display
+            .as_ref()?;
         match lua.registry_value::<Function>(key) {
             Ok(func) => func,
             Err(e) => {
@@ -5027,7 +5036,10 @@ fn projection_from_lua(value: LuaValue) -> Option<PromptProjection> {
                 let (LuaValue::String(key), LuaValue::String(value)) = (key, value) else {
                     return None;
                 };
-                metadata.insert(key.to_str().ok()?.to_owned(), value.to_str().ok()?.to_owned());
+                metadata.insert(
+                    key.to_str().ok()?.to_owned(),
+                    value.to_str().ok()?.to_owned(),
+                );
             }
         }
         _ => return None,
@@ -5835,7 +5847,7 @@ fn cause_to_lua(lua: &Lua, cause: &PromptCause, content: bool) -> mlua::Result<T
 fn scope_rule_to_lua(lua: &Lua, rule: &PromptScopeRule) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set("scope", rule.scope.as_str())?;
-    t.set("rule", rule.rule.as_deref())?;
+    t.set("rule", rule.rule.as_deref().unwrap_or(rule.scope.as_str()))?;
     t.set("matched_rule", rule.matched_rule.as_deref())?;
     t.set("held_rule", rule.held_rule.as_deref())?;
     if let Some(cause) = &rule.cause {
@@ -5890,12 +5902,112 @@ fn facts_to_lua(lua: &Lua, facts: &PromptToolFacts) -> mlua::Result<Table> {
     Ok(t)
 }
 
+fn write_tool_fields(lua: &Lua, t: &Table, facts: &PromptToolFacts) -> mlua::Result<()> {
+    if let Some(description) = &facts.description {
+        t.set("description", description.as_str())?;
+    }
+    if let Some(workdir) = &facts.workdir {
+        t.set("workdir", workdir.as_str())?;
+    }
+    if let Some(timeout) = facts.timeout {
+        t.set("timeout", timeout)?;
+    }
+    if let Some(background) = facts.background {
+        t.set("background", background)?;
+    }
+    if !facts.paths.is_empty() {
+        t.set(
+            "paths",
+            lua.create_sequence_from(facts.paths.iter().map(String::as_str))?,
+        )?;
+    }
+    if !facts.ranges.is_empty() {
+        let ranges = lua.create_table_with_capacity(facts.ranges.len(), 0)?;
+        for (i, range) in facts.ranges.iter().enumerate() {
+            let r = lua.create_table()?;
+            r.set("start_line", range.start)?;
+            r.set("end_line", range.end)?;
+            ranges.raw_set(i + 1, r)?;
+        }
+        t.set("ranges", ranges)?;
+    }
+    if !facts.diffs.is_empty() {
+        let start_line = facts.ranges.first().and_then(|range| range.start);
+        let blocks = lua.create_table_with_capacity(facts.diffs.len(), 0)?;
+        for (i, diff) in facts.diffs.iter().enumerate() {
+            let d = lua.create_table()?;
+            d.set("before", diff.old.as_str())?;
+            d.set("after", diff.new.as_str())?;
+            if let Some(path) = &diff.path {
+                d.set("path", path.as_str())?;
+            }
+            if let Some(start_line) = start_line {
+                d.set("start_line", start_line)?;
+            }
+            blocks.raw_set(i + 1, d)?;
+        }
+        t.set("diff_blocks", blocks)?;
+    }
+    Ok(())
+}
+
+fn fallback_redirect_parts(text: &str) -> (String, String) {
+    const OPS: [&str; 10] = ["<<-", "<<<", ">>", ">&", "<&", "<>", ">|", "<<", ">", "<"];
+    let trimmed = text.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && bytes[start].is_ascii_digit() {
+        start += 1;
+    }
+    let rest = &trimmed[start..];
+    let Some(op) = OPS.iter().find(|op| rest.starts_with(**op)) else {
+        return (String::new(), trimmed.to_owned());
+    };
+    ((*op).to_owned(), rest[op.len()..].trim_start().to_owned())
+}
+
+fn fallback_heredoc_parts(text: &str) -> (String, String) {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    let (_, delimiter) = fallback_redirect_parts(first);
+    let delimiter = delimiter.trim_matches(|c| c == '\'' || c == '"').to_owned();
+    let rest: Vec<&str> = lines.collect();
+    let body = if rest
+        .last()
+        .is_some_and(|line| line.trim().trim_matches(|c| c == '\'' || c == '"') == delimiter)
+    {
+        rest[..rest.len() - 1].join("\n")
+    } else {
+        rest.join("\n")
+    };
+    (delimiter, body)
+}
+
+fn redirect_to_lua(lua: &Lua, op: &str, target: &str, text: &str) -> mlua::Result<Table> {
+    let entry = lua.create_table()?;
+    entry.set("op", op)?;
+    entry.set("target", target)?;
+    entry.set("text", text)?;
+    Ok(entry)
+}
+
+fn heredoc_to_lua(lua: &Lua, delimiter: &str, body: &str, text: &str) -> mlua::Result<Table> {
+    let entry = lua.create_table()?;
+    entry.set("delimiter", delimiter)?;
+    entry.set("body", body)?;
+    entry.set("text", text)?;
+    Ok(entry)
+}
+
 fn bash_to_lua(lua: &Lua, bash: &BashAnalysis) -> mlua::Result<Table> {
     let t = lua.create_table()?;
-    t.set(
-        "steps",
-        lua.create_sequence_from(bash.steps.iter().map(String::as_str))?,
-    )?;
+    let steps = lua.create_table_with_capacity(bash.steps.len(), 0)?;
+    for (i, step) in bash.steps.iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("command", step.as_str())?;
+        steps.raw_set(i + 1, entry)?;
+    }
+    t.set("steps", steps)?;
     let pipelines = lua.create_table_with_capacity(bash.pipelines.len(), 0)?;
     for (i, pipeline) in bash.pipelines.iter().enumerate() {
         pipelines.raw_set(
@@ -5904,14 +6016,41 @@ fn bash_to_lua(lua: &Lua, bash: &BashAnalysis) -> mlua::Result<Table> {
         )?;
     }
     t.set("pipelines", pipelines)?;
+    let redirects = lua.create_table_with_capacity(bash.redirects.len(), 0)?;
+    if bash.redirect_details.is_empty() {
+        for (i, text) in bash.redirects.iter().enumerate() {
+            let (op, target) = fallback_redirect_parts(text);
+            redirects.raw_set(i + 1, redirect_to_lua(lua, &op, &target, text)?)?;
+        }
+    } else {
+        for (i, redirect) in bash.redirect_details.iter().enumerate() {
+            redirects.raw_set(
+                i + 1,
+                redirect_to_lua(lua, &redirect.op, &redirect.target, &redirect.text)?,
+            )?;
+        }
+    }
+    t.set("redirects", redirects)?;
+    let heredocs = lua.create_table_with_capacity(bash.heredocs.len(), 0)?;
+    if bash.heredoc_details.is_empty() {
+        for (i, text) in bash.heredocs.iter().enumerate() {
+            let (delimiter, body) = fallback_heredoc_parts(text);
+            heredocs.raw_set(i + 1, heredoc_to_lua(lua, &delimiter, &body, text)?)?;
+        }
+    } else {
+        for (i, heredoc) in bash.heredoc_details.iter().enumerate() {
+            heredocs.raw_set(
+                i + 1,
+                heredoc_to_lua(lua, &heredoc.delimiter, &heredoc.body, &heredoc.text)?,
+            )?;
+        }
+    }
+    t.set("heredocs", heredocs)?;
     t.set(
-        "redirects",
-        lua.create_sequence_from(bash.redirects.iter().map(String::as_str))?,
+        "complexity",
+        if bash.complex { "complex" } else { "simple" },
     )?;
-    t.set(
-        "heredocs",
-        lua.create_sequence_from(bash.heredocs.iter().map(String::as_str))?,
-    )?;
+    t.set("force", bash.forced)?;
     t.set("complex", bash.complex)?;
     t.set("forced", bash.forced)?;
     Ok(t)
@@ -5965,6 +6104,12 @@ fn display_to_lua(lua: &Lua, display: &PromptDisplay, tool: &str) -> mlua::Resul
     if let Some(workdir) = &display.workdir {
         t.set("workdir", workdir.as_str())?;
     }
+    if let Some(timeout) = display.timeout {
+        t.set("timeout", timeout)?;
+    }
+    if let Some(background) = display.background {
+        t.set("background", background)?;
+    }
     if let Some(command) = &display.effective_command {
         let command_table = lua.create_table()?;
         command_table.set("text", command.as_str())?;
@@ -5973,7 +6118,9 @@ fn display_to_lua(lua: &Lua, display: &PromptDisplay, tool: &str) -> mlua::Resul
         command_table.set("display_only", true)?;
         t.set("effective_command", command_table)?;
     }
-    t.set("rewritten", display.rewritten)?;
+    if display.rewritten {
+        t.set("rewritten", true)?;
+    }
     if !display.metadata.is_empty() {
         let metadata = lua.create_table()?;
         for (key, value) in &display.metadata {
@@ -5984,8 +6131,79 @@ fn display_to_lua(lua: &Lua, display: &PromptDisplay, tool: &str) -> mlua::Resul
     Ok(t)
 }
 
-fn preview_to_lua(lua: &Lua, preview: &PromptPreview) -> mlua::Result<Table> {
+fn preview_snapshot_to_lua(lua: &Lua, preview: &PreviewSnapshot) -> mlua::Result<Table> {
     let t = lua.create_table()?;
+    t.set("kind", preview.kind)?;
+    t.set("path", preview.path.as_str())?;
+    t.set("snapshot", true)?;
+    t.set("truncated", preview.truncated)?;
+    t.set("lines", snapshot_lines_to_lua(lua, &preview.lines)?)?;
+    if !preview.hunks.is_empty() {
+        t.set("hunks", hunks_to_lua(lua, &preview.hunks)?)?;
+    }
+    if let Some(context) = &preview.context {
+        t.set("context", context_to_lua(lua, context)?)?;
+    }
+    Ok(t)
+}
+
+fn hunks_to_lua(lua: &Lua, hunks: &[DiffHunk]) -> mlua::Result<Table> {
+    let out = lua.create_table_with_capacity(hunks.len(), 0)?;
+    for (i, hunk) in hunks.iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("before_start", hunk.before_start)?;
+        entry.set("after_start", hunk.after_start)?;
+        let lines = lua.create_table_with_capacity(hunk.lines.len(), 0)?;
+        for (j, line) in hunk.lines.iter().enumerate() {
+            let item = lua.create_table()?;
+            match line {
+                DiffLine::Unchanged(text) => {
+                    item.set("kind", "unchanged")?;
+                    item.set("text", text.as_str())?;
+                }
+                DiffLine::Removed(spans) | DiffLine::Added(spans) => {
+                    item.set(
+                        "kind",
+                        if matches!(line, DiffLine::Removed(_)) {
+                            "removed"
+                        } else {
+                            "added"
+                        },
+                    )?;
+                    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+                    item.set("text", text)?;
+                    let span_tables = lua.create_table_with_capacity(spans.len(), 0)?;
+                    for (k, span) in spans.iter().enumerate() {
+                        let s = lua.create_table()?;
+                        s.set("text", span.text.as_str())?;
+                        s.set("emphasized", span.emphasized)?;
+                        span_tables.raw_set(k + 1, s)?;
+                    }
+                    item.set("spans", span_tables)?;
+                }
+            }
+            lines.raw_set(j + 1, item)?;
+        }
+        entry.set("lines", lines)?;
+        out.raw_set(i + 1, entry)?;
+    }
+    Ok(out)
+}
+
+fn context_to_lua(lua: &Lua, context: &PreviewContext) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("start_line", context.start_line)?;
+    t.set("end_line", context.end_line)?;
+    t.set("total_lines", context.total_lines)?;
+    Ok(t)
+}
+
+fn legacy_preview_to_lua(lua: &Lua, preview: &PromptPreview) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("kind", "preview")?;
+    t.set("path", "")?;
+    t.set("snapshot", true)?;
+    t.set("truncated", false)?;
     t.set("lines", snapshot_lines_to_lua(lua, &preview.lines)?)?;
     if let Some(language) = &preview.language {
         t.set("language", language.as_str())?;
@@ -6005,6 +6223,7 @@ fn permission_view_request_table(
     lua: &Lua,
     req: &PermissionPromptViewRequest,
     content: bool,
+    preview: Option<&PreviewSnapshot>,
 ) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set("tool", req.tool.as_str())?;
@@ -6048,15 +6267,22 @@ fn permission_view_request_table(
         }
         t.set("scope_rules", rules)?;
         t.set("facts", facts_to_lua(lua, &req.facts)?)?;
+        write_tool_fields(lua, &t, &req.facts)?;
         if let Some(bash) = &req.bash {
             t.set("bash", bash_to_lua(lua, bash)?)?;
         }
         if let Some(display) = &req.display {
             t.set("display", display_to_lua(lua, display, &req.tool)?)?;
         }
-        if let Some(preview) = &req.preview {
-            t.set("preview", preview_to_lua(lua, preview)?)?;
+        if let Some(preview) = preview {
+            t.set("preview", preview_snapshot_to_lua(lua, preview)?)?;
+        } else if let Some(preview) = &req.preview {
+            t.set("preview", legacy_preview_to_lua(lua, preview)?)?;
         }
+        t.set(
+            "default_body",
+            snapshot_lines_to_lua(lua, &req.builtin_body)?,
+        )?;
         if let Some(highlight) = &req.highlight {
             t.set("highlight", highlight_to_lua(lua, highlight)?)?;
         }
@@ -6180,7 +6406,8 @@ async fn permission_prompt_view(
     req: PermissionPromptViewRequest,
 ) -> Option<PermissionPromptBody> {
     let generation = req.generation;
-    let deadline = Instant::now() + PERMISSION_PROMPT_VIEW_DEADLINE;
+    let started = Instant::now();
+    let deadline = started + PERMISSION_PROMPT_VIEW_DEADLINE;
     let plugin_content: HashMap<Arc<str>, bool> = plugins
         .borrow()
         .iter()
@@ -6216,6 +6443,33 @@ async fn permission_prompt_view(
         let effective = own[i] && own[i + 1..].iter().all(|permitted| *permitted);
         access.insert(layer.func.to_pointer() as usize, (own[i], effective));
     }
+    let any_permitted = access.values().any(|(_, effective)| *effective);
+    let preview: Option<Arc<PreviewSnapshot>> =
+        if any_permitted && permission_preview::preview_kind(&req.tool).is_some() {
+            let preview_deadline = deadline.min(started + PREVIEW_PRECOMPUTE_DEADLINE);
+            let key = PreviewKey::new(&req);
+            match timeout_at(
+                tokio::time::Instant::from_std(preview_deadline),
+                permission_preview::precompute(lua, &req),
+            )
+            .await
+            {
+                Ok(preview) => preview.map(Arc::new),
+                Err(_) => {
+                    tracing::warn!(
+                        slot = PERMISSION_PROMPT_VIEW_SLOT,
+                        tool = %req.tool,
+                        request_id = %req.tool_id,
+                        generation = req.generation,
+                        "permission prompt preview timed out"
+                    );
+                    permission_preview::cache_store(lua, key, None);
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let req = Arc::new(req);
     let observer = Arc::new(PermissionViewObserver::new(Arc::clone(&req)));
     let run = async {
@@ -6231,6 +6485,7 @@ async fn permission_prompt_view(
         })?;
         let args_request = Arc::clone(&req);
         let access = Arc::new(access);
+        let args_preview = preview;
         let args_for = move |lua: &Lua, layer: &SlotLayer| {
             let (own, permitted) = access
                 .get(&(layer.func.to_pointer() as usize))
@@ -6242,7 +6497,12 @@ async fn permission_prompt_view(
                     permission_view_redacted_warning(&plugin)
                 });
             }
-            let req_table = permission_view_request_table(lua, &args_request, permitted)?;
+            let req_table = permission_view_request_table(
+                lua,
+                &args_request,
+                permitted,
+                args_preview.as_deref(),
+            )?;
             let ctx_table = permission_view_ctx_table(lua, &args_request)?;
             Ok(MultiValue::from_vec(vec![
                 LuaValue::Table(req_table),
@@ -10028,7 +10288,7 @@ mod tests {
                     cause_detail = req.cause.detail,
                     rule_scope = req.scope_rules[1].scope,
                     fact_description = req.facts.description,
-                    bash_step = req.bash.steps[1],
+                    bash_step = req.bash.steps[1].command,
                     display_description = req.display.description,
                     preview_line = req.preview.lines[1][1][1],
                     highlight_theme = req.highlight.theme_generation,
@@ -10550,6 +10810,853 @@ mod tests {
         async fn view_with_no_layers_returns_no_body_without_calling_any_plugin() {
             let harness = ViewHarness::new(&[]);
             assert!(harness.run(view_request()).await.is_none());
+        }
+
+        fn details_request(
+            tool: &str,
+            input: Value,
+            scopes: Vec<String>,
+            scope_rules: Vec<PromptScopeRule>,
+            tool_id: &str,
+        ) -> PermissionPromptViewRequest {
+            let details = maki_agent::permission_prompt::build_details(
+                &maki_config::ToolKey::native(tool),
+                &input,
+                &scopes,
+                scope_rules,
+                vec![],
+                None,
+                None,
+                false,
+            );
+            PermissionPromptViewRequest::from_details(
+                1,
+                details,
+                tool.to_owned(),
+                tool_id.to_owned(),
+                input,
+                scopes,
+                None,
+                80,
+                12,
+                false,
+                PermissionViewReason::Open,
+                VIEW_THEME_GEN,
+                vec![SnapshotLine::plain(VIEW_BUILTIN.into())],
+            )
+        }
+
+        #[tokio::test]
+        async fn projection_exposes_normalized_fields_and_display_without_changing_authorization() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                local function has_redirect()
+                    for _, r in ipairs(req.bash.redirects) do
+                        if r.op == ">" and r.target == "out.txt" and r.text == "> out.txt" then
+                            return true
+                        end
+                    end
+                    return false
+                end
+                local function has_heredoc()
+                    for _, h in ipairs(req.bash.heredocs) do
+                        if h.delimiter == "EOF" and h.body == "body" and h.text:find("EOF", 1, true) then
+                            return true
+                        end
+                    end
+                    return false
+                end
+                seen = {
+                    rules = #req.scope_rules,
+                    rule1 = req.scope_rules[1].rule,
+                    rule2 = req.scope_rules[2].rule,
+                    allow = req.allow_scopes[1],
+                    steps = #req.bash.steps,
+                    step1 = req.bash.steps[1].command,
+                    pipelines = #req.bash.pipelines,
+                    redirect = has_redirect(),
+                    heredoc = has_heredoc(),
+                    complexity = req.bash.complexity,
+                    force = req.bash.force,
+                    description = req.description,
+                    workdir = req.workdir,
+                    timeout = req.timeout,
+                    background = req.background,
+                    effective = req.display.effective_command.text,
+                    display_only = req.display.effective_command.display_only,
+                    rewritten = req.display.rewritten,
+                    source = req.display.metadata.source,
+                    default_text = req.default_body[1][1][1],
+                    input_command = req.input.command,
+                }
+                return prev(req, ctx)
+                "#,
+            );
+            let input = serde_json::json!({
+                "command": "echo hi | grep h > out.txt\ncat <<EOF\nbody\nEOF\necho $(date)",
+                "description": "run pipeline",
+                "workdir": "/tmp",
+                "timeout": 30,
+                "background": true,
+            });
+            let rules = vec![
+                PromptScopeRule {
+                    scope: "cargo test".into(),
+                    rule: Some("cargo *".into()),
+                    ..Default::default()
+                },
+                PromptScopeRule {
+                    scope: "cargo build".into(),
+                    rule: Some("cargo *".into()),
+                    ..Default::default()
+                },
+            ];
+            let mut req = details_request(
+                "bash",
+                input,
+                vec!["cargo test".into(), "cargo build".into()],
+                rules,
+                VIEW_ID,
+            );
+            req.allow_scopes = vec!["cargo *".into()];
+            req.display = Some(PromptDisplay {
+                description: Some("run pipeline".into()),
+                workdir: Some("/tmp".into()),
+                effective_command: Some("printf hi".into()),
+                rewritten: true,
+                metadata: [("source".into(), "rtk".into())].into_iter().collect(),
+                ..Default::default()
+            });
+            let scopes = req.scopes.clone();
+            let scope_rules = req.scope_rules.clone();
+            let _ = harness.run(req).await.expect("default body");
+            assert_eq!(scopes, ["cargo test", "cargo build"]);
+            assert_eq!(scope_rules.len(), 2);
+
+            let text = |name: &str| harness.eval_string(&format!("seen.{name}"));
+            assert_eq!(text("rule1"), "cargo *");
+            assert_eq!(text("rule2"), "cargo *");
+            assert_eq!(text("allow"), "cargo *");
+            assert_eq!(harness.eval_string("tostring(seen.rules)"), "2");
+            assert_eq!(text("step1"), "echo hi");
+            assert_eq!(text("complexity"), "complex");
+            assert_eq!(text("description"), "run pipeline");
+            assert_eq!(text("workdir"), "/tmp");
+            assert_eq!(text("effective"), "printf hi");
+            assert_eq!(text("source"), "rtk");
+            assert_eq!(text("default_text"), VIEW_BUILTIN);
+            assert!(text("input_command").contains("echo hi"));
+            assert_eq!(harness.eval_string("tostring(seen.timeout)"), "30");
+            assert!(harness.eval_bool("seen.background"));
+            assert!(harness.eval_bool("seen.redirect"));
+            assert!(harness.eval_bool("seen.heredoc"));
+            assert!(harness.eval_bool("seen.display_only"));
+            assert!(harness.eval_bool("seen.rewritten"));
+            assert!(!harness.eval_bool("seen.force"));
+            assert!(
+                harness
+                    .eval_string("tostring(seen.steps)")
+                    .parse::<usize>()
+                    .unwrap()
+                    > 0
+            );
+            assert!(
+                harness
+                    .eval_string("tostring(seen.pipelines)")
+                    .parse::<usize>()
+                    .unwrap()
+                    > 0
+            );
+        }
+
+        #[tokio::test]
+        async fn flat_tool_fields_cover_file_tools_and_omit_bash_analysis() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                seen = {
+                    path = req.paths[1],
+                    start_line = req.ranges[1].start_line,
+                    end_line = req.ranges[1].end_line,
+                    before = req.diff_blocks[1].before,
+                    after = req.diff_blocks[1].after,
+                    block_path = req.diff_blocks[1].path,
+                    block_start = req.diff_blocks[1].start_line,
+                    bash_missing = req.bash == nil,
+                }
+                return prev(req, ctx)
+                "#,
+            );
+            let input = serde_json::json!({
+                "path": "/tmp/a.txt",
+                "start": 2,
+                "end": 4,
+                "old_string": "a",
+                "new_string": "b",
+            });
+            let _ = harness
+                .run(details_request("edit", input, vec![], vec![], VIEW_ID))
+                .await
+                .expect("default body");
+            assert_eq!(harness.eval_string("seen.path"), "/tmp/a.txt");
+            assert_eq!(harness.eval_string("tostring(seen.start_line)"), "2");
+            assert_eq!(harness.eval_string("tostring(seen.end_line)"), "4");
+            assert_eq!(harness.eval_string("seen.before"), "a");
+            assert_eq!(harness.eval_string("seen.after"), "b");
+            assert_eq!(harness.eval_string("seen.block_path"), "/tmp/a.txt");
+            assert_eq!(harness.eval_string("tostring(seen.block_start)"), "2");
+            assert!(harness.eval_bool("seen.bash_missing"));
+        }
+
+        fn preview_reading_layer() -> &'static str {
+            r#"
+            local function linetext(line)
+                local out = ""
+                for _, span in ipairs(line) do out = out .. span[1] end
+                return out
+            end
+            seen = {
+                has_preview = req.preview ~= nil,
+                kind = req.preview and req.preview.kind,
+                path = req.preview and req.preview.path,
+                snapshot = req.preview and req.preview.snapshot,
+                truncated = req.preview and req.preview.truncated,
+                line_count = req.preview and #req.preview.lines or 0,
+                lines = {},
+                hunks = req.preview and req.preview.hunks and #req.preview.hunks or 0,
+                hunk_texts = {},
+                hunk_kinds = {},
+                has_context = req.preview and req.preview.context ~= nil,
+            }
+            if req.preview then
+                for _, line in ipairs(req.preview.lines) do
+                    seen.lines[#seen.lines + 1] = linetext(line)
+                end
+                if req.preview.hunks then
+                    for _, hunk in ipairs(req.preview.hunks) do
+                        for _, line in ipairs(hunk.lines) do
+                            seen.hunk_texts[#seen.hunk_texts + 1] = line.text
+                            seen.hunk_kinds[#seen.hunk_kinds + 1] = line.kind
+                        end
+                    end
+                end
+                if req.preview.context then
+                    seen.context_start = req.preview.context.start_line
+                    seen.context_end = req.preview.context.end_line
+                    seen.context_total = req.preview.context.total_lines
+                end
+            end
+            return prev(req, ctx)
+            "#
+        }
+
+        #[tokio::test]
+        async fn edit_preview_shows_file_diff_hunks_and_lines() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("edit.txt");
+            std::fs::write(&path, "keep\nold\n").unwrap();
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(VIEW_PLUGIN, None, preview_reading_layer());
+            let input = serde_json::json!({
+                "path": path.to_string_lossy(),
+                "old_string": "old",
+                "new_string": "new",
+            });
+            let _ = harness
+                .run(details_request("edit", input, vec![], vec![], VIEW_ID))
+                .await
+                .expect("default body");
+            assert!(harness.eval_bool("seen.has_preview"));
+            assert_eq!(harness.eval_string("seen.kind"), "edit");
+            assert_eq!(harness.eval_string("seen.path"), path.to_string_lossy());
+            assert!(harness.eval_bool("seen.snapshot"));
+            assert!(!harness.eval_bool("seen.truncated"));
+            let lines = harness.eval_string("table.concat(seen.lines, '|')");
+            assert!(lines.contains("old"), "{lines}");
+            assert!(lines.contains("new"), "{lines}");
+            assert!(
+                harness
+                    .eval_string("tostring(seen.hunks)")
+                    .parse::<usize>()
+                    .unwrap()
+                    > 0
+            );
+            let kinds = harness.eval_string("table.concat(seen.hunk_kinds, ',')");
+            assert!(kinds.contains("removed"), "{kinds}");
+            assert!(kinds.contains("added"), "{kinds}");
+        }
+
+        #[tokio::test]
+        async fn write_preview_models_new_files_as_added_lines() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("new.txt");
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(VIEW_PLUGIN, None, preview_reading_layer());
+            let input = serde_json::json!({
+                "path": path.to_string_lossy(),
+                "content": "hello\nworld\n",
+            });
+            let _ = harness
+                .run(details_request("write", input, vec![], vec![], VIEW_ID))
+                .await
+                .expect("default body");
+            assert!(harness.eval_bool("seen.has_preview"));
+            assert_eq!(harness.eval_string("seen.kind"), "write");
+            assert!(harness.eval_bool("seen.snapshot"));
+            assert!(!harness.eval_bool("seen.truncated"));
+            let lines = harness.eval_string("table.concat(seen.lines, '|')");
+            assert!(lines.contains("+ hello"), "{lines}");
+            let kinds = harness.eval_string("table.concat(seen.hunk_kinds, ',')");
+            assert!(kinds.contains("added"), "{kinds}");
+            let texts = harness.eval_string("table.concat(seen.hunk_texts, '|')");
+            assert!(texts.contains("hello"), "{texts}");
+        }
+
+        #[tokio::test]
+        async fn read_preview_shows_bounded_context_and_truncates_oversized_files() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let small = dir.path().join("small.txt");
+            std::fs::write(&small, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(VIEW_PLUGIN, None, preview_reading_layer());
+            let input = serde_json::json!({
+                "path": small.to_string_lossy(),
+                "offset": 2,
+                "limit": 2,
+            });
+            let _ = harness
+                .run(details_request("read", input, vec![], vec![], VIEW_ID))
+                .await
+                .expect("default body");
+            assert_eq!(harness.eval_string("seen.kind"), "read");
+            assert!(harness.eval_bool("seen.snapshot"));
+            assert!(!harness.eval_bool("seen.truncated"));
+            assert_eq!(harness.eval_string("tostring(seen.line_count)"), "2");
+            let lines = harness.eval_string("table.concat(seen.lines, '|')");
+            assert!(lines.contains("2 l2"), "{lines}");
+            assert!(lines.contains("3 l3"), "{lines}");
+            assert!(harness.eval_bool("seen.has_context"));
+            assert_eq!(harness.eval_string("tostring(seen.context_start)"), "2");
+            assert_eq!(harness.eval_string("tostring(seen.context_end)"), "3");
+            assert_eq!(harness.eval_string("tostring(seen.context_total)"), "5");
+
+            let big = dir.path().join("big.txt");
+            let content: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+            std::fs::write(&big, content).unwrap();
+            let input = serde_json::json!({
+                "path": big.to_string_lossy(),
+                "offset": 1,
+                "limit": 0,
+            });
+            let mut req = details_request("read", input, vec![], vec![], "call-big");
+            req.request_revision = 2;
+            let _ = harness.run(req).await.expect("default body");
+            assert!(harness.eval_bool("seen.truncated"));
+            let count: usize = harness
+                .eval_string("tostring(seen.line_count)")
+                .parse()
+                .unwrap();
+            assert_eq!(count, crate::permission_preview::PREVIEW_MAX_LINES);
+            assert_eq!(harness.eval_string("tostring(seen.context_total)"), "300");
+        }
+
+        #[tokio::test]
+        async fn preview_failure_is_omitted_and_the_view_still_runs() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let missing = dir.path().join("missing.txt");
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                seen_missing = req.preview == nil
+                local b = ui.buf({ scratch = true })
+                b:line("still ok")
+                return b
+                "#,
+            );
+            let input = serde_json::json!({
+                "path": missing.to_string_lossy(),
+                "old_string": "a",
+                "new_string": "b",
+            });
+            let body = harness
+                .run(details_request("edit", input, vec![], vec![], VIEW_ID))
+                .await
+                .expect("custom body");
+            assert!(harness.eval_bool("seen_missing"));
+            assert_eq!(body_text(&body), "still ok");
+
+            let bad = dir.path().join("binary.bin");
+            std::fs::write(&bad, [0xff, 0xfe, 0xfd]).unwrap();
+            let input = serde_json::json!({
+                "path": bad.to_string_lossy(),
+                "offset": 1,
+                "limit": 2,
+            });
+            let mut req = details_request("read", input, vec![], vec![], "call-bad");
+            req.request_revision = 1;
+            let body = harness.run(req).await.expect("custom body");
+            assert!(harness.eval_bool("seen_missing"));
+            assert_eq!(body_text(&body), "still ok");
+        }
+
+        #[tokio::test]
+        async fn preview_is_skipped_for_redacted_chains_and_no_layers() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("file.txt");
+            std::fs::write(&path, "content\n").unwrap();
+            let request = || {
+                let input = serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "offset": 1,
+                    "limit": 0,
+                });
+                details_request("read", input, vec![], vec![], VIEW_ID)
+            };
+
+            let no_layers = ViewHarness::new(&[]);
+            assert!(no_layers.run(request()).await.is_none());
+            assert_eq!(
+                no_layers
+                    .lua
+                    .app_data_ref::<crate::permission_preview::PreviewCache>()
+                    .map_or(0, |cache| cache.len()),
+                0,
+                "no layer must skip preview precompute"
+            );
+
+            let redacted = ViewHarness::new(&[(VIEW_PLUGIN, PluginPermissions::denied())]);
+            redacted.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                seen = {preview_missing = req.preview == nil, default_missing = req.default_body == nil}
+                return prev(req, ctx)
+                "#,
+            );
+            let _ = redacted.run(request()).await.expect("default body");
+            assert!(redacted.eval_bool("seen.preview_missing"));
+            assert!(redacted.eval_bool("seen.default_missing"));
+            assert_eq!(
+                redacted
+                    .lua
+                    .app_data_ref::<crate::permission_preview::PreviewCache>()
+                    .map_or(0, |cache| cache.len()),
+                0,
+                "redacted-only chain must not read files"
+            );
+        }
+
+        #[tokio::test]
+        async fn mixed_chain_attaches_preview_only_to_permitted_layers() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("file.txt");
+            std::fs::write(&path, "content\n").unwrap();
+            let input = serde_json::json!({"path": path.to_string_lossy()});
+
+            let privileged_outer = ViewHarness::new(&[
+                (INNER_PLUGIN, PluginPermissions::denied()),
+                (OUTER_PLUGIN, grants_session_read(OUTER_PLUGIN)),
+            ]);
+            privileged_outer.add_layer(
+                INNER_PLUGIN,
+                None,
+                r#"inner = {preview_missing = req.preview == nil, default_missing = req.default_body == nil} return nil"#,
+            );
+            privileged_outer.add_layer(
+                OUTER_PLUGIN,
+                None,
+                r#"outer = {preview = req.preview ~= nil, default_body = req.default_body ~= nil} return prev(req, ctx)"#,
+            );
+            let _ = privileged_outer
+                .run(details_request(
+                    "read",
+                    input.clone(),
+                    vec![],
+                    vec![],
+                    VIEW_ID,
+                ))
+                .await
+                .expect("default body");
+            assert!(privileged_outer.eval_bool("outer.preview"));
+            assert!(privileged_outer.eval_bool("outer.default_body"));
+            assert!(privileged_outer.eval_bool("inner.preview_missing"));
+            assert!(privileged_outer.eval_bool("inner.default_missing"));
+
+            let unprivileged_outer = ViewHarness::new(&[
+                (INNER_PLUGIN, grants_session_read(INNER_PLUGIN)),
+                (OUTER_PLUGIN, PluginPermissions::denied()),
+            ]);
+            unprivileged_outer.add_layer(
+                INNER_PLUGIN,
+                None,
+                r#"inner_missing = req.preview == nil return nil"#,
+            );
+            unprivileged_outer.add_layer(
+                OUTER_PLUGIN,
+                None,
+                r#"outer_missing = req.preview == nil return prev(req, ctx)"#,
+            );
+            let _ = unprivileged_outer
+                .run(details_request("read", input, vec![], vec![], VIEW_ID))
+                .await
+                .expect("default body");
+            assert!(unprivileged_outer.eval_bool("inner_missing"));
+            assert!(unprivileged_outer.eval_bool("outer_missing"));
+            assert_eq!(
+                unprivileged_outer
+                    .lua
+                    .app_data_ref::<crate::permission_preview::PreviewCache>()
+                    .map_or(0, |cache| cache.len()),
+                0,
+                "no layer can see content, so no preview is read"
+            );
+        }
+
+        #[tokio::test]
+        async fn preview_cache_reuses_snapshots_and_recomputes_on_a_new_prompt() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("file.txt");
+            std::fs::write(&path, "one\n").unwrap();
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                local function text()
+                    local out = ""
+                    for _, line in ipairs(req.preview.lines) do
+                        for _, span in ipairs(line) do out = out .. span[1] end
+                    end
+                    return out
+                end
+                seen_text = text()
+                seen_snapshot = req.preview.snapshot
+                seen_scope = req.scopes[1]
+                seen_rule = req.scope_rules[1].rule
+                return prev(req, ctx)
+                "#,
+            );
+            let make_req = |id: &str, revision: u64, generation: u64| {
+                let input = serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "offset": 1,
+                    "limit": 0,
+                });
+                let rules = vec![PromptScopeRule {
+                    scope: "read-scope".into(),
+                    rule: Some("read *".into()),
+                    ..Default::default()
+                }];
+                let mut req = details_request("read", input, vec!["read-scope".into()], rules, id);
+                req.request_revision = revision;
+                req.generation = generation;
+                req
+            };
+            let _ = harness
+                .run(make_req("call-cache", 0, 1))
+                .await
+                .expect("body");
+            let first = harness.eval_string("seen_text");
+            assert!(first.contains("one"), "{first}");
+            assert!(harness.eval_bool("seen_snapshot"));
+
+            std::fs::write(&path, "changed\n").unwrap();
+            let mut resized = make_req("call-cache", 0, 2);
+            resized.layout_reason = PermissionViewReason::Resize;
+            resized.width = 100;
+            resized.expanded = true;
+            let _ = harness.run(resized).await.expect("body");
+            let reused = harness.eval_string("seen_text");
+            assert!(reused.contains("one"), "stale snapshot reused: {reused}");
+            assert!(!reused.contains("changed"));
+            assert!(harness.eval_bool("seen_snapshot"));
+            assert_eq!(harness.eval_string("seen_scope"), "read-scope");
+            assert_eq!(harness.eval_string("seen_rule"), "read *");
+
+            let _ = harness.run(make_req("call-new", 1, 3)).await.expect("body");
+            let fresh = harness.eval_string("seen_text");
+            assert!(fresh.contains("changed"), "new prompt recomputes: {fresh}");
+            assert_eq!(harness.eval_string("seen_scope"), "read-scope");
+            assert_eq!(harness.eval_string("seen_rule"), "read *");
+
+            for i in 0..crate::permission_preview::PREVIEW_CACHE_ENTRIES + 2 {
+                let _ = harness
+                    .run(make_req(
+                        &format!("call-bound-{i}"),
+                        i as u64 + 2,
+                        10 + i as u64,
+                    ))
+                    .await
+                    .expect("body");
+            }
+            let cache = harness
+                .lua
+                .app_data_ref::<crate::permission_preview::PreviewCache>()
+                .expect("preview cache");
+            assert_eq!(
+                cache.len(),
+                crate::permission_preview::PREVIEW_CACHE_ENTRIES
+            );
+        }
+
+        #[tokio::test]
+        async fn view_composes_host_spans_synchronously_and_rebakes_on_theme_change() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("edit.txt");
+            std::fs::write(&path, "old\n").unwrap();
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                local b = ui.buf({ scratch = true })
+                for _, line in ipairs(req.default_body) do b:line(line) end
+                for _, line in ipairs(req.display.effective_command.spans) do b:line(line) end
+                for _, line in ipairs(req.preview.lines) do b:line(line) end
+                b:lines(ui.diff("left\n", "right\n"))
+                seen_generation = ctx.theme_generation
+                seen_highlight_generation = req.highlight and req.highlight.theme_generation or 0
+                seen_reason = ctx.reason
+                return b
+                "#,
+            );
+            let input = serde_json::json!({
+                "path": path.to_string_lossy(),
+                "old_string": "old",
+                "new_string": "new",
+            });
+            let mut req = details_request("edit", input.clone(), vec![], vec![], VIEW_ID);
+            req.display = Some(PromptDisplay {
+                effective_command: Some("printf new".into()),
+                ..Default::default()
+            });
+            req.highlight = Some(PromptHighlight {
+                theme_generation: VIEW_THEME_GEN,
+                lines: vec![SnapshotLine::plain(VIEW_BUILTIN.into())],
+            });
+            let body = harness.run(req).await.expect("composed body");
+            let text = body_text(&body);
+            assert!(text.contains(VIEW_BUILTIN), "{text}");
+            assert!(text.contains("printf new"), "{text}");
+            assert!(text.contains("new"), "{text}");
+            assert!(text.contains("right"), "{text}");
+            assert_eq!(harness.eval_string("seen_reason"), "open");
+            assert_eq!(
+                harness.eval_string("tostring(seen_generation)"),
+                VIEW_THEME_GEN.to_string()
+            );
+
+            let mut themed = details_request("edit", input, vec![], vec![], VIEW_ID);
+            themed.generation = 2;
+            themed.layout_reason = PermissionViewReason::Theme;
+            themed.theme_generation = VIEW_THEME_GEN + 1;
+            themed.display = Some(PromptDisplay {
+                effective_command: Some("printf new".into()),
+                ..Default::default()
+            });
+            themed.builtin_body = vec![SnapshotLine::plain("rebaked body".into())];
+            themed.highlight = Some(PromptHighlight {
+                theme_generation: VIEW_THEME_GEN + 1,
+                lines: themed.builtin_body.clone(),
+            });
+            let body = harness.run(themed).await.expect("themed body");
+            let text = body_text(&body);
+            assert!(text.contains("rebaked body"), "{text}");
+            assert!(!text.contains(VIEW_BUILTIN));
+            assert_eq!(harness.eval_string("seen_reason"), "theme");
+            assert_eq!(
+                harness.eval_string("tostring(seen_generation)"),
+                (VIEW_THEME_GEN + 1).to_string()
+            );
+            assert_eq!(
+                harness.eval_string("tostring(seen_highlight_generation)"),
+                (VIEW_THEME_GEN + 1).to_string()
+            );
+        }
+
+        #[tokio::test]
+        async fn nil_deferral_prev_single_shot_and_stashed_prev_follow_the_contract() {
+            let harness = ViewHarness::new(&[
+                (INNER_PLUGIN, grants_session_read(INNER_PLUGIN)),
+                (OUTER_PLUGIN, grants_session_read(OUTER_PLUGIN)),
+            ]);
+            harness.add_layer(
+                INNER_PLUGIN,
+                None,
+                r#"
+                inner_calls = inner_calls + 1
+                local b = ui.buf({ scratch = true })
+                b:line("inner body")
+                return b
+                "#,
+            );
+            harness.add_layer(
+                OUTER_PLUGIN,
+                None,
+                r#"
+                if mode == "nil" then return nil end
+                if mode == "consume" then
+                    local b = prev(req, ctx)
+                    local ok, err = pcall(prev, req, ctx)
+                    second_ok = ok
+                    second_err = tostring(err)
+                    return b
+                end
+                if mode == "stash" then
+                    stashed = prev
+                    local b = ui.buf({ scratch = true })
+                    b:line("outer body")
+                    return b
+                end
+                return prev(req, ctx)
+                "#,
+            );
+            harness.lua.globals().set("inner_calls", 0).unwrap();
+            let mut req = view_request();
+            harness.lua.globals().set("mode", "nil").unwrap();
+            let body = harness.run(req.clone()).await.expect("inner body");
+            assert_eq!(body_text(&body), "inner body");
+            assert_eq!(harness.eval_string("tostring(inner_calls)"), "1");
+
+            harness.lua.globals().set("mode", "consume").unwrap();
+            req.generation = 2;
+            let body = harness.run(req).await.expect("inner body");
+            assert_eq!(body_text(&body), "inner body");
+            assert_eq!(
+                harness.eval_string("tostring(inner_calls)"),
+                "2",
+                "prev must run the rest of the chain once"
+            );
+            assert!(!harness.eval_bool("second_ok"));
+            assert!(
+                harness
+                    .eval_string("second_err")
+                    .contains("already consumed")
+            );
+
+            harness.lua.globals().set("mode", "stash").unwrap();
+            let mut req = view_request();
+            req.generation = 3;
+            let body = harness.run(req).await.expect("outer body");
+            assert_eq!(body_text(&body), "outer body");
+            let (ok, err): (bool, String) = harness
+                .lua
+                .load("local ok, err = pcall(stashed, {}, {}) return ok, tostring(err)")
+                .eval()
+                .unwrap();
+            assert!(!ok);
+            assert!(err.contains("expired"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn async_highlight_and_fs_read_yield_and_fall_back_to_builtin() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            let fs = crate::api::fs::create_fs_table(
+                &harness.lua,
+                &PluginPermissions::trusted(),
+                Arc::from(VIEW_PLUGIN),
+            )
+            .unwrap();
+            harness.lua.globals().set("fs", fs).unwrap();
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                if mode == "highlight" then
+                    local lines = ui.highlight("fn main() {}", "rust")
+                    local b = ui.buf({ scratch = true })
+                    b:line("wrong")
+                    return b
+                end
+                if mode == "fs" then
+                    local text = fs.read("/etc/hosts")
+                    local b = ui.buf({ scratch = true })
+                    b:line(tostring(text))
+                    return b
+                end
+                local b = ui.buf({ scratch = true })
+                b:line("ok")
+                return b
+                "#,
+            );
+            for (generation, mode) in ["highlight", "fs"].into_iter().enumerate() {
+                harness.lua.globals().set("mode", mode).unwrap();
+                let mut req = view_request();
+                req.generation = generation as u64 + 1;
+                let out = harness.run(req).await;
+                assert!(out.is_none(), "{mode} must yield and fall back");
+            }
+            harness.lua.globals().set("mode", "").unwrap();
+            let mut req = view_request();
+            req.generation = 10;
+            let out = harness.run(req).await.expect("layer stays eligible");
+            assert_eq!(body_text(&out), "ok");
+        }
+
+        #[tokio::test]
+        async fn repeated_views_strip_extra_fields_and_leave_no_buffers() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                local b = ui.buf({ scratch = true })
+                b:on("click", function() error("click must not be attached") end)
+                b:on("change", function() error("change must not be attached") end)
+                live, in_view = live_state()
+                b:line("temp body")
+                return {
+                    body = b,
+                    handlers = { click = function() error("must not run") end },
+                    command = { action = "file_picker" },
+                    extra = true,
+                }
+                "#,
+            );
+            for generation in 1..=8 {
+                let mut req = view_request();
+                req.generation = generation;
+                let body = harness.run(req).await.expect("temp body");
+                assert_eq!(body_text(&body), "temp body");
+                assert!(!harness.eval_bool("live"));
+                assert!(harness.eval_bool("in_view"));
+            }
+        }
+
+        #[tokio::test]
+        async fn repeated_failures_keep_falling_back_and_the_layer_stays_registered() {
+            let harness = ViewHarness::new(&[(VIEW_PLUGIN, grants_session_read(VIEW_PLUGIN))]);
+            harness.add_layer(
+                VIEW_PLUGIN,
+                None,
+                r#"
+                if mode == "throw" then error("boom") end
+                if mode == "invalid" then return { nope = true } end
+                local b = ui.buf({ scratch = true })
+                b:line("recovered")
+                return b
+                "#,
+            );
+            for (mode, count) in [("throw", 2), ("invalid", 2)] {
+                harness.lua.globals().set("mode", mode).unwrap();
+                for generation in 1..=count {
+                    let mut req = view_request();
+                    req.generation = generation as u64;
+                    assert!(harness.run(req).await.is_none(), "{mode} must fall back");
+                }
+            }
+            harness.lua.globals().set("mode", "").unwrap();
+            let mut req = view_request();
+            req.generation = 99;
+            let body = harness.run(req).await.expect("layer still registered");
+            assert_eq!(body_text(&body), "recovered");
         }
     }
 }

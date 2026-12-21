@@ -704,8 +704,8 @@ fn invoke_chain_sync(chain: SyncChain, idx: usize) -> LuaResult<MultiValue> {
     if let Some(observer) = &chain.observer {
         observer.layer_left(&layer);
     }
-    let values = result?;
     let reached = take_state(&state, PrevState::Expired);
+    let values = result?;
     if is_nil_answer(&values) {
         return match reached {
             PrevState::Armed => invoke_chain_sync(chain, idx - 1),
@@ -962,15 +962,22 @@ pub(crate) fn parse_capability(
 ///
 /// `ui.permission_prompt` formats the body of the permission prompt. A layer
 /// takes `function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }`,
-/// or defers with `nil` or `prev(req, ctx)`. The host skips Lua and
-/// pre-highlighting when no layer exists. The chain is synchronous, shares one
-/// 500 ms deadline and falls back to the built-in body on any failure. Each
-/// layer sees a view built for its own grants and ceiling, and redaction
-/// attenuates inward through `prev`. `session_read` gates every content field,
-/// including `input`, `scopes`, `allow_scopes`, normalized tool facts, bash
-/// analysis, display metadata, previews, highlights and content-bearing
-/// reasons. Without it `req.redacted` is `true` and maki warns once per plugin.
-/// See [`maki.ui`](/docs/lua-api/#maki-ui-permission-prompt-body).
+/// or defers with nothing, `nil` or `prev(req, ctx)`. `prev` runs the rest of
+/// the chain once and throws on a second call or after the layer returns. The
+/// host skips Lua, preview reads and pre-highlighting when no layer exists.
+/// The chain is synchronous, shares one 500 ms deadline and falls back to the
+/// built-in body on any throw, invalid return, yield or timeout. Each layer
+/// sees a view built for its own grants and ceiling, and redaction attenuates
+/// inward through `prev`. `session_read` gates every content field, including
+/// `input`, `scopes`, `allow_scopes`, aligned `scope_rules`, flat normalized
+/// tool fields, structured bash analysis, display metadata, `default_body`,
+/// previews, highlights and content-bearing reasons. Without it
+/// `req.redacted` is `true` and maki warns once per plugin. For `edit`,
+/// `write` and `read`, permitted layers receive a cached, bounded,
+/// display-only `req.preview` snapshot, and `maki.ui.diff` renders diff lines
+/// synchronously. Temp buffers are snapshotted at the reply boundary and their
+/// handlers and extra reply fields are stripped. See
+/// [`maki.ui`](/docs/lua-api/#maki-ui-permission-prompt-body).
 ///
 /// Wrapping a slot another plugin declared steers a chain that plugin's
 /// callers trust, so it costs whatever the owner priced it at in

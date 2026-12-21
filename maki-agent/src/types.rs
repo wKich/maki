@@ -867,6 +867,10 @@ pub struct PromptToolFacts {
     pub ranges: Vec<PromptRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diffs: Vec<PromptDiffBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub append: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -910,6 +914,22 @@ impl PromptEffectFacts {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PromptRedirect {
+    pub op: String,
+    pub target: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptHeredoc {
+    pub delimiter: String,
+    pub body: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BashAnalysis {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
@@ -919,6 +939,10 @@ pub struct BashAnalysis {
     pub redirects: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heredocs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_details: Vec<PromptRedirect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heredoc_details: Vec<PromptHeredoc>,
     pub complex: bool,
     pub forced: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
