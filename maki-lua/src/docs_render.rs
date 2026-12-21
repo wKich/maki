@@ -163,7 +163,7 @@ rows and what a collapsed group shows. The TUI keeps scrolling, search,
 expansion, selection and streaming. A view is a `layout` function that hands
 back `message` and `group` items, and the host draws them.
 
-The standalone `maki-compact` plugin registers `maki-compact.compact` with
+The standalone `maki-plugin-compact-view` plugin registers `maki-plugin-compact-view.compact` with
 this same public API. Select a view with `ui.transcript_view`.
 
 {PERMISSIONS}
