@@ -1,23 +1,29 @@
 use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
+use maki_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
+use maki_config::ToolKey;
+use maki_config::project::TrustState;
+use maki_lua::{PermissionPromptViewRequest, PermissionViewReason};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use serde_json::Value;
 
-use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
-use maki_config::ToolKey;
-use maki_config::project::TrustState;
-
-use crate::components::Overlay;
-use crate::components::form::{FORM_WRAP, render_form};
+use crate::components::form::{FORM_WRAP, form_block};
 use crate::components::hint_line;
 use crate::components::is_ctrl;
-use crate::components::{Caret, field_line, painted_caret};
+use crate::components::tool_display::resolve_span_style;
+use crate::components::{Caret, Overlay, field_line, painted_caret};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
+
+const TITLE: &str = " Permission Required ";
+const COLLAPSED_BODY_ROWS: u16 = 6;
+const INDICATOR_PREFIX: &str = "  ";
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -44,6 +50,9 @@ const HINT_DENY_ROW_UNTRUSTED: &[(&str, &str)] = &[
     ("d", "Deny project (this session)"),
     ("D", "Deny-always (all, saved)"),
 ];
+const HINT_SCROLL_ROW: &[(&str, &str)] = &[("j/k", "Scroll"), ("PgUp/PgDn", "Page")];
+const HINT_EXPAND_ROW: &[(&str, &str)] = &[("e", "Expand")];
+const HINT_COLLAPSE_ROW: &[(&str, &str)] = &[("e", "Collapse")];
 const UNTRUSTED_NOTICE: &str = "folder not trusted, project answers last for this session only";
 /// Nothing is written into a folder the user declined, so the answer that
 /// survives a restart is the global one and the prompt has to name it.
@@ -142,13 +151,28 @@ impl ProjectAnswers {
             (false, _) => Self::SessionOnly,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::SessionUntilTrusted => "session_until_trusted",
+            Self::SessionOnly => "session_only",
+        }
+    }
+
+    pub fn is_trusted(self) -> bool {
+        matches!(self, Self::Saved)
+    }
 }
 
 struct Request {
     id: String,
     tool: ToolKey,
+    input: Value,
     scopes: Vec<String>,
     subagent_id: Option<String>,
+    task_id: Option<String>,
+    session_id: String,
     allow_scopes: Vec<String>,
     project_answers: ProjectAnswers,
     /// Set when a plugin escalated the call, so the user sees why they are
@@ -171,6 +195,20 @@ struct FieldCaret {
     caret: Caret,
 }
 
+struct PromptMetrics {
+    inner_width: u16,
+    top: Vec<Line<'static>>,
+    body: Vec<Line<'static>>,
+    bottom: Vec<Line<'static>>,
+    field: Option<FieldCaret>,
+    top_rows: u16,
+    bottom_rows: u16,
+    body_rows: u16,
+    viewport: u16,
+    overflow: bool,
+    height: u16,
+}
+
 /// Every request parks a tool call until it is answered, so asks that arrive
 /// while one is on screen queue up behind it instead of replacing it.
 pub struct PermissionPrompt {
@@ -179,6 +217,10 @@ pub struct PermissionPrompt {
     queue: VecDeque<Request>,
     state: PromptState,
     buffer: TextBuffer,
+    expanded: bool,
+    scroll: u16,
+    viewport_rows: u16,
+    custom_body: Option<Vec<SnapshotLine>>,
 }
 
 impl Overlay for PermissionPrompt {
@@ -209,18 +251,29 @@ impl PermissionPrompt {
             queue: VecDeque::new(),
             state: PromptState::Normal,
             buffer: TextBuffer::new(String::new()),
+            expanded: false,
+            scroll: 0,
+            viewport_rows: COLLAPSED_BODY_ROWS,
+            custom_body: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
         id: String,
         tool: ToolKey,
+        input: Value,
         scopes: Vec<String>,
         subagent_id: Option<String>,
+        task_id: Option<String>,
+        session_id: String,
         project_answers: ProjectAnswers,
         reason: Option<String>,
     ) {
+        if self.queue.is_empty() {
+            self.reset_entry();
+        }
         let allow_scopes = generalized_scopes(&tool, &scopes);
         let allow_scopes = if allow_scopes == scopes {
             vec![]
@@ -230,8 +283,11 @@ impl PermissionPrompt {
         self.queue.push_back(Request {
             id,
             tool,
+            input,
             scopes,
             subagent_id,
+            task_id,
+            session_id,
             allow_scopes,
             project_answers,
             reason,
@@ -241,6 +297,10 @@ impl PermissionPrompt {
     fn reset_entry(&mut self) {
         self.state = PromptState::Normal;
         self.buffer = TextBuffer::new(String::new());
+        self.expanded = false;
+        self.scroll = 0;
+        self.viewport_rows = COLLAPSED_BODY_ROWS;
+        self.custom_body = None;
     }
 
     /// A cancelled subagent has nothing left to answer with, so its asks leave
@@ -259,6 +319,70 @@ impl PermissionPrompt {
 
     pub(crate) fn tool(&self) -> Option<&ToolKey> {
         self.queue.front().map(|request| &request.tool)
+    }
+
+    pub fn front_id(&self) -> Option<&str> {
+        self.queue.front().map(|request| request.id.as_str())
+    }
+
+    pub fn expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub fn set_custom_body(&mut self, body: Option<Vec<SnapshotLine>>) {
+        self.custom_body = body;
+    }
+
+    pub fn clear_custom_body(&mut self) -> bool {
+        self.custom_body.take().is_some()
+    }
+
+    pub fn available_rows(&self, width: u16, max_panel_height: u16) -> u16 {
+        let Some(request) = self.queue.front() else {
+            return 0;
+        };
+        let inner_width = width.saturating_sub(2);
+        let top_rows = wrapped_rows(&self.build_top_chrome(request), inner_width);
+        let (bottom, _) = self.build_bottom_chrome(request, true, true);
+        let bottom_rows = wrapped_rows(&bottom, inner_width);
+        let inner_height = max_panel_height.saturating_sub(2);
+        let space = inner_height.saturating_sub(top_rows.saturating_add(bottom_rows));
+        let cap = if self.expanded {
+            u16::MAX
+        } else {
+            COLLAPSED_BODY_ROWS
+        };
+        cap.min(space.saturating_sub(1))
+    }
+
+    pub fn view_request(
+        &self,
+        generation: u64,
+        width: u16,
+        available_rows: u16,
+        layout_reason: PermissionViewReason,
+    ) -> Option<PermissionPromptViewRequest> {
+        let request = self.queue.front()?;
+        Some(PermissionPromptViewRequest {
+            generation,
+            tool: request.tool.to_string(),
+            tool_id: request.id.clone(),
+            input: request.input.clone(),
+            scopes: request.scopes.clone(),
+            allow_scopes: request.allow_scopes.clone(),
+            reason: request.reason.clone(),
+            subagent_id: request.subagent_id.clone(),
+            task_id: request.task_id.clone(),
+            session_id: request.session_id.clone(),
+            queued: self.queue.len().saturating_sub(1),
+            project_answers: request.project_answers.as_str(),
+            project_trusted: request.project_answers.is_trusted(),
+            width,
+            available_rows,
+            expanded: self.expanded,
+            layout_reason,
+            builtin_body: Self::builtin_body(request),
+        })
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AnsweredRequest> {
@@ -325,6 +449,38 @@ impl PermissionPrompt {
             };
         }
         match key.code {
+            KeyCode::Char('j') => {
+                self.scroll = self.scroll.saturating_add(1);
+                None
+            }
+            KeyCode::Char('k') => {
+                self.scroll = self.scroll.saturating_sub(1);
+                None
+            }
+            KeyCode::PageDown => {
+                self.scroll = self
+                    .scroll
+                    .saturating_add(self.viewport_rows.max(1));
+                None
+            }
+            KeyCode::PageUp => {
+                self.scroll = self
+                    .scroll
+                    .saturating_sub(self.viewport_rows.max(1));
+                None
+            }
+            KeyCode::Home => {
+                self.scroll = 0;
+                None
+            }
+            KeyCode::End => {
+                self.scroll = u16::MAX;
+                None
+            }
+            KeyCode::Char('e') => {
+                self.expanded = !self.expanded;
+                None
+            }
             KeyCode::Char('y') => Some(PermissionAnswer::AllowOnce),
             KeyCode::Char('n') => {
                 *state = PromptState::DenyEditing;
@@ -362,36 +518,50 @@ impl PermissionPrompt {
         }
     }
 
-    fn build_lines(&self) -> Vec<Line<'static>> {
-        self.build_lines_with_caret().0
+    fn builtin_body(request: &Request) -> Vec<SnapshotLine> {
+        let label = |text: &str| SnapshotSpan {
+            text: text.to_owned(),
+            style: SpanStyle::Named("tool_dim".into()),
+        };
+        let value = |text: &str| SnapshotSpan {
+            text: text.to_owned(),
+            style: SpanStyle::Named("foreground".into()),
+        };
+        let mut lines = Vec::new();
+        for (i, scope) in request.scopes.iter().enumerate() {
+            let label_text = if i == 0 { "  scope " } else { "      + " };
+            lines.push(SnapshotLine {
+                spans: vec![label(label_text), value(scope)],
+            });
+        }
+        for (i, allow) in request.allow_scopes.iter().enumerate() {
+            let label_text = if i == 0 { "  allow " } else { "      + " };
+            lines.push(SnapshotLine {
+                spans: vec![label(label_text), value(allow)],
+            });
+        }
+        lines
     }
 
-    fn build_lines_with_caret(&self) -> (Vec<Line<'static>>, Option<FieldCaret>) {
-        let Some(Request {
-            tool,
-            scopes,
-            subagent_id,
-            allow_scopes,
-            project_answers,
-            reason,
-            ..
-        }) = self.queue.front()
-        else {
-            return (vec![], None);
-        };
-        let (state, buffer) = (&self.state, &self.buffer);
+    fn body_snapshot(&self, request: &Request) -> Vec<SnapshotLine> {
+        self.custom_body
+            .clone()
+            .unwrap_or_else(|| Self::builtin_body(request))
+    }
+
+    fn build_top_chrome(&self, request: &Request) -> Vec<Line<'static>> {
         let t = theme::current();
         let label_style = t.tool_dim;
         let value_style = Style::new().fg(t.foreground);
 
         let mut tool_spans = vec![Span::raw("  "), Span::styled("tool  ", label_style)];
-        if subagent_id.is_some() {
+        if request.subagent_id.is_some() {
             tool_spans.push(Span::styled("[subtask] ", t.item_desc));
         }
-        tool_spans.push(Span::styled(tool.to_string(), value_style));
+        tool_spans.push(Span::styled(request.tool.to_string(), value_style));
 
         let mut lines = vec![Line::raw(""), Line::from(tool_spans)];
-        if let Some(reason) = reason {
+        if let Some(reason) = &request.reason {
             lines.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled("why   ", label_style),
@@ -406,26 +576,19 @@ impl PermissionPrompt {
                 Span::styled(format!("{waiting} {QUEUED_NOTICE}"), t.item_desc),
             ]));
         }
-        for (i, s) in scopes.iter().enumerate() {
-            let label = if i == 0 { "scope " } else { "    + " };
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(label, label_style),
-                Span::styled(s.clone(), value_style),
-            ]));
-        }
+        lines
+    }
 
-        if !allow_scopes.is_empty() {
-            for (i, g) in allow_scopes.iter().enumerate() {
-                let label = if i == 0 { "allow " } else { "    + " };
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(label, label_style),
-                    Span::styled(g.clone(), value_style),
-                ]));
-            }
-        }
-
+    fn build_bottom_chrome(
+        &self,
+        request: &Request,
+        show_toggle: bool,
+        scroll_hint: bool,
+    ) -> (Vec<Line<'static>>, Option<FieldCaret>) {
+        let t = theme::current();
+        let label_style = t.tool_dim;
+        let (state, buffer) = (&self.state, &self.buffer);
+        let mut lines = Vec::new();
         let mut field = None;
         if *state == PromptState::DenyEditing {
             let (text, cursor_byte, tail_style) = if buffer.value().is_empty() {
@@ -443,8 +606,8 @@ impl PermissionPrompt {
             lines.push(line);
         }
 
-        let saved = *project_answers == ProjectAnswers::Saved;
-        let notices: &[&'static str] = match project_answers {
+        let saved = request.project_answers.is_trusted();
+        let notices: &[&'static str] = match request.project_answers {
             ProjectAnswers::Saved => &[],
             ProjectAnswers::SessionUntilTrusted => &[UNTRUSTED_NOTICE, TRUST_TO_SAVE_NOTICE],
             ProjectAnswers::SessionOnly => &[UNTRUSTED_NOTICE, UNTRUSTED_DURABLE_ANSWER],
@@ -485,45 +648,219 @@ impl PermissionPrompt {
                 lines.push(hint_line(DENY_GUIDANCE_HINTS));
             }
             PromptState::Normal => {
-                let rows: &[&[(&str, &str)]] = if saved {
-                    &[HINT_ALLOW_ROW, HINT_DENY_ROW]
+                let mut rows: Vec<&[(&str, &str)]> = Vec::new();
+                if saved {
+                    rows.push(HINT_ALLOW_ROW);
+                    rows.push(HINT_DENY_ROW);
                 } else {
-                    &[HINT_ALLOW_ROW_UNTRUSTED, HINT_DENY_ROW_UNTRUSTED]
-                };
-                lines.extend(aligned_hint_rows(rows));
+                    rows.push(HINT_ALLOW_ROW_UNTRUSTED);
+                    rows.push(HINT_DENY_ROW_UNTRUSTED);
+                }
+                if scroll_hint {
+                    rows.push(HINT_SCROLL_ROW);
+                }
+                if show_toggle {
+                    rows.push(if self.expanded {
+                        HINT_COLLAPSE_ROW
+                    } else {
+                        HINT_EXPAND_ROW
+                    });
+                }
+                lines.extend(aligned_hint_rows(&rows));
             }
         }
         lines.push(Line::raw(""));
         (lines, field)
     }
 
-    /// Returns the cell the deny field painted its caret in. The row comes
-    /// from how far the lines above it wrap, and the cell is reported only if
-    /// the frame really holds the caret there.
-    pub fn view(&self, frame: &mut Frame, area: Rect) -> Option<Position> {
+    fn metrics(&self, width: u16, max_panel_height: u16) -> Option<PromptMetrics> {
+        let request = self.queue.front()?;
+        let inner_width = width.saturating_sub(2);
+        let top = self.build_top_chrome(request);
+        let body_lines: Vec<Line<'static>> = self
+            .body_snapshot(request)
+            .iter()
+            .map(snapshot_line_to_line)
+            .collect();
+        let body_rows = wrapped_rows(&body_lines, inner_width);
+        let top_rows = wrapped_rows(&top, inner_width);
+        let show_toggle = self.expanded || body_rows > COLLAPSED_BODY_ROWS;
+        let inner_height = max_panel_height.saturating_sub(2);
+        let (mut bottom, mut field) = self.build_bottom_chrome(request, show_toggle, false);
+        let mut bottom_rows = wrapped_rows(&bottom, inner_width);
+        let (mut viewport, mut overflow) = compute_viewport(
+            inner_height,
+            top_rows,
+            bottom_rows,
+            body_rows,
+            self.expanded,
+        );
+        if overflow {
+            let rebuilt = self.build_bottom_chrome(request, show_toggle, true);
+            bottom = rebuilt.0;
+            field = rebuilt.1;
+            bottom_rows = wrapped_rows(&bottom, inner_width);
+            (viewport, overflow) = compute_viewport(
+                inner_height,
+                top_rows,
+                bottom_rows,
+                body_rows,
+                self.expanded,
+            );
+        }
+        let used_inner = top_rows
+            .saturating_add(viewport)
+            .saturating_add(bottom_rows)
+            .saturating_add(u16::from(overflow));
+        let height = used_inner.saturating_add(2).min(max_panel_height);
+        Some(PromptMetrics {
+            inner_width,
+            top,
+            body: body_lines,
+            bottom,
+            field,
+            top_rows,
+            bottom_rows,
+            body_rows,
+            viewport,
+            overflow,
+            height,
+        })
+    }
+
+    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Option<Position> {
         if !self.is_open() {
             return None;
         }
-        let (lines, field) = self.build_lines_with_caret();
-        let lines_above = field
-            .as_ref()
-            .map(|field| lines[..field.row].to_vec())
-            .unwrap_or_default();
+        let metrics = self.metrics(area.width, area.height)?;
+        self.viewport_rows = metrics.viewport.max(1);
+        self.scroll = self
+            .scroll
+            .min(metrics.body_rows.saturating_sub(metrics.viewport));
         let t = theme::current();
-        let inner = render_form(&t, " Permission Required ", frame, area, lines, (0, 0));
-        let field = field?;
-        let rows_above = Paragraph::new(lines_above)
-            .wrap(FORM_WRAP)
-            .line_count(inner.width);
-        painted_caret(frame.buffer_mut(), inner, &field.caret, rows_above)
+        let block = form_block(&t, TITLE);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let mut y = inner.y;
+        let bottom_limit = inner.y.saturating_add(inner.height);
+        if metrics.top_rows > 0 {
+            let height = metrics.top_rows.min(inner.height);
+            let area = Rect::new(inner.x, y, inner.width, height);
+            frame.render_widget(
+                Paragraph::new(metrics.top.clone())
+                    .style(Style::new().fg(t.foreground))
+                    .wrap(FORM_WRAP),
+                area,
+            );
+            y = y.saturating_add(height);
+        }
+        let body_rows = metrics.viewport.min(bottom_limit.saturating_sub(y));
+        if body_rows > 0 {
+            let area = Rect::new(inner.x, y, inner.width, body_rows);
+            frame.render_widget(
+                Paragraph::new(metrics.body.clone())
+                    .style(Style::new().fg(t.foreground))
+                    .wrap(FORM_WRAP)
+                    .scroll((self.scroll, 0)),
+                area,
+            );
+            y = y.saturating_add(body_rows);
+        }
+        if metrics.overflow && y < bottom_limit {
+            let text = if metrics.viewport == 0 {
+                format!("{INDICATOR_PREFIX}{} body lines hidden", metrics.body_rows)
+            } else {
+                let first = self.scroll.saturating_add(1);
+                let last = self.scroll.saturating_add(metrics.viewport);
+                format!(
+                    "{INDICATOR_PREFIX}lines {first}-{last} of {}",
+                    metrics.body_rows
+                )
+            };
+            let area = Rect::new(inner.x, y, inner.width, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(text, t.tool_dim))),
+                area,
+            );
+            y = y.saturating_add(1);
+        }
+        let bottom_rows = metrics.bottom_rows.min(bottom_limit.saturating_sub(y));
+        if bottom_rows > 0 {
+            let area = Rect::new(inner.x, y, inner.width, bottom_rows);
+            frame.render_widget(
+                Paragraph::new(metrics.bottom.clone())
+                    .style(Style::new().fg(t.foreground))
+                    .wrap(FORM_WRAP),
+                area,
+            );
+            if let Some(field) = &metrics.field {
+                let rows_above = Paragraph::new(metrics.bottom[..field.row].to_vec())
+                    .wrap(FORM_WRAP)
+                    .line_count(metrics.inner_width);
+                return painted_caret(frame.buffer_mut(), area, &field.caret, rows_above);
+            }
+        }
+        None
     }
 
-    pub fn height(&self, width: u16) -> u16 {
-        let inner_width = width.saturating_sub(2);
-        let lines = self.build_lines();
-        let para = Paragraph::new(lines).wrap(FORM_WRAP);
-        para.line_count(inner_width) as u16 + 2
+    pub fn height(&self, width: u16, max_bottom: u16) -> u16 {
+        self.metrics(width, max_bottom)
+            .map_or(0, |metrics| metrics.height)
     }
+
+    #[cfg(test)]
+    fn build_lines(&self) -> Vec<Line<'static>> {
+        let Some(request) = self.queue.front() else {
+            return vec![];
+        };
+        let mut lines = self.build_top_chrome(request);
+        let body = self.body_snapshot(request);
+        lines.extend(body.iter().map(snapshot_line_to_line));
+        let show_toggle =
+            self.expanded || body.len() as u16 > COLLAPSED_BODY_ROWS;
+        let (bottom, _) = self.build_bottom_chrome(request, show_toggle, false);
+        lines.extend(bottom);
+        lines
+    }
+}
+
+fn wrapped_rows(lines: &[Line<'static>], width: u16) -> u16 {
+    Paragraph::new(lines.to_vec())
+        .wrap(FORM_WRAP)
+        .line_count(width.max(1))
+        .min(u16::MAX as usize) as u16
+}
+
+fn compute_viewport(
+    inner_height: u16,
+    top_rows: u16,
+    bottom_rows: u16,
+    body_rows: u16,
+    expanded: bool,
+) -> (u16, bool) {
+    let space = inner_height.saturating_sub(top_rows.saturating_add(bottom_rows));
+    let desired = if expanded {
+        body_rows
+    } else {
+        body_rows.min(COLLAPSED_BODY_ROWS)
+    };
+    let overflow = space > 0 && (desired > space || body_rows > desired);
+    let viewport = if overflow {
+        desired.min(space.saturating_sub(1))
+    } else {
+        desired.min(space)
+    };
+    (viewport, overflow)
+}
+
+fn snapshot_line_to_line(line: &SnapshotLine) -> Line<'static> {
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .iter()
+        .map(|span| Span::styled(span.text.clone(), resolve_span_style(&span.style)))
+        .collect();
+    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -535,6 +872,9 @@ mod tests {
     use maki_config::ToolKey;
     use maki_config::project::{TrustQuestion, TrustState};
     use maki_storage::trusted_folders::CanonicalFolder;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
     use test_case::test_case;
 
     use super::{
@@ -547,10 +887,34 @@ mod tests {
     const MAIN_ID: &str = "id";
     const SUB_ID: &str = "id-2";
     const SUB_AGENT: &str = "sub-2";
+    const SESSION_ID: &str = "session";
+
+    fn push_ask(
+        prompt: &mut PermissionPrompt,
+        id: &str,
+        tool: ToolKey,
+        scopes: Vec<String>,
+        subagent_id: Option<String>,
+        project_answers: ProjectAnswers,
+        reason: Option<String>,
+    ) {
+        prompt.push(
+            id.into(),
+            tool,
+            serde_json::Value::Null,
+            scopes,
+            subagent_id,
+            None,
+            SESSION_ID.into(),
+            project_answers,
+            reason,
+        );
+    }
 
     fn open_with(prompt: &mut PermissionPrompt, project_answers: ProjectAnswers) {
-        prompt.push(
-            MAIN_ID.into(),
+        push_ask(
+            prompt,
+            MAIN_ID,
             ToolKey::native("bash"),
             vec!["execute".into()],
             None,
@@ -560,8 +924,9 @@ mod tests {
     }
 
     fn push_subagent_ask(prompt: &mut PermissionPrompt) {
-        prompt.push(
-            SUB_ID.into(),
+        push_ask(
+            prompt,
+            SUB_ID,
             ToolKey::native("read"),
             vec!["/tmp/x".into()],
             Some(SUB_AGENT.into()),
@@ -660,8 +1025,9 @@ mod tests {
     #[test]
     fn wildcard_tool_key_opens() {
         let mut prompt = PermissionPrompt::new();
-        prompt.push(
-            MAIN_ID.into(),
+        push_ask(
+            &mut prompt,
+            MAIN_ID,
             ToolKey::Wildcard,
             vec![],
             None,
@@ -798,8 +1164,9 @@ mod tests {
     #[test_case(None ; "without_reason")]
     fn why_row_follows_reason(reason: Option<&str>) {
         let mut prompt = PermissionPrompt::new();
-        prompt.push(
-            MAIN_ID.into(),
+        push_ask(
+            &mut prompt,
+            MAIN_ID,
             ToolKey::native("bash"),
             vec!["execute".into()],
             None,
@@ -818,5 +1185,171 @@ mod tests {
                 .then(|| text.trim_start()[WHY_LABEL.len()..].trim().to_owned())
         });
         assert_eq!(why_row.as_deref(), reason);
+    }
+
+    const LONG_SCOPES: usize = 12;
+    const RENDER_WIDTH: u16 = 100;
+    const RENDER_HEIGHT: u16 = 30;
+
+    fn long_prompt() -> PermissionPrompt {
+        let mut prompt = PermissionPrompt::new();
+        let scopes = (1..=LONG_SCOPES)
+            .map(|i| format!("/tmp/scope-{i:02}"))
+            .collect();
+        push_ask(
+            &mut prompt,
+            MAIN_ID,
+            ToolKey::native("read"),
+            scopes,
+            None,
+            ProjectAnswers::Saved,
+            None,
+        );
+        prompt
+    }
+
+    fn render_prompt(
+        prompt: &mut PermissionPrompt,
+        width: u16,
+        height: u16,
+    ) -> (String, Option<Position>) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut caret = None;
+        terminal
+            .draw(|frame| {
+                caret = prompt.view(frame, frame.area());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if let Some(cell) = buf.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            text.push('\n');
+        }
+        (text, caret)
+    }
+
+    fn render_natural(prompt: &mut PermissionPrompt) -> String {
+        let height = prompt.height(RENDER_WIDTH, RENDER_HEIGHT);
+        render_prompt(prompt, RENDER_WIDTH, height).0
+    }
+
+    #[test]
+    fn oversized_body_scrolls_while_chrome_stays_fixed() {
+        let mut prompt = long_prompt();
+        let (screen, _) = render_prompt(&mut prompt, RENDER_WIDTH, RENDER_HEIGHT);
+        assert!(screen.contains("Permission Required"), "{screen}");
+        assert!(screen.contains("tool"), "{screen}");
+        assert!(screen.contains("Allow"), "{screen}");
+        assert!(screen.contains("lines 1-6 of 12"), "{screen}");
+        assert!(!screen.contains("scope-12"), "{screen}");
+
+        for _ in 0..LONG_SCOPES {
+            prompt.handle_key(key(KeyCode::Char('j')));
+        }
+        let (screen, _) = render_prompt(&mut prompt, RENDER_WIDTH, RENDER_HEIGHT);
+        assert!(screen.contains("tool"), "{screen}");
+        assert!(screen.contains("Allow"), "{screen}");
+        assert!(screen.contains("lines 7-12 of 12"), "{screen}");
+        assert!(screen.contains("scope-12"), "{screen}");
+        assert!(!screen.contains("scope-01"), "{screen}");
+    }
+
+    #[test]
+    fn short_body_has_no_scroll_or_expand_affordance() {
+        let mut prompt = open_prompt();
+        let (screen, _) = render_prompt(&mut prompt, RENDER_WIDTH, RENDER_HEIGHT);
+        assert!(screen.contains("scope"), "{screen}");
+        assert!(!screen.contains("lines "), "{screen}");
+        assert!(!screen.contains("Expand"), "{screen}");
+        assert!(!screen.contains("Scroll"), "{screen}");
+    }
+
+    #[test]
+    fn expand_and_collapse_toggle_the_body_without_answering() {
+        let mut prompt = long_prompt();
+        let collapsed_height = prompt.height(RENDER_WIDTH, RENDER_HEIGHT);
+        let collapsed = render_natural(&mut prompt);
+        assert!(collapsed.contains("Expand"), "{collapsed}");
+        assert!(!collapsed.contains("scope-12"), "{collapsed}");
+
+        assert!(prompt.handle_key(key(KeyCode::Char('e'))).is_none());
+        assert!(prompt.expanded());
+        assert!(prompt.is_open());
+        let expanded = render_natural(&mut prompt);
+        assert!(expanded.contains("Collapse"), "{expanded}");
+        assert!(expanded.contains("scope-12"), "{expanded}");
+        assert!(prompt.height(RENDER_WIDTH, RENDER_HEIGHT) > collapsed_height);
+
+        assert!(prompt.handle_key(key(KeyCode::Char('e'))).is_none());
+        assert!(!prompt.expanded());
+        assert!(prompt.is_open());
+        let collapsed = render_natural(&mut prompt);
+        assert!(collapsed.contains("Expand"), "{collapsed}");
+        assert!(!collapsed.contains("scope-12"), "{collapsed}");
+    }
+
+    #[test_case(KeyCode::Char('j') ; "j")]
+    #[test_case(KeyCode::Char('k') ; "k")]
+    #[test_case(KeyCode::PageUp ; "page_up")]
+    #[test_case(KeyCode::PageDown ; "page_down")]
+    #[test_case(KeyCode::Home ; "home")]
+    #[test_case(KeyCode::End ; "end")]
+    #[test_case(KeyCode::Char('e') ; "expand")]
+    fn view_keys_never_answer_or_cancel(code: KeyCode) {
+        let mut prompt = long_prompt();
+        assert!(prompt.handle_key(key(code)).is_none());
+        assert!(prompt.is_open());
+        assert_eq!(prompt.state, PromptState::Normal);
+    }
+
+    #[test]
+    fn queue_front_change_resets_view_state() {
+        let mut prompt = long_prompt();
+        push_subagent_ask(&mut prompt);
+        prompt.handle_key(key(KeyCode::Char('e')));
+        prompt.handle_key(key(KeyCode::Char('j')));
+        assert!(prompt.expanded());
+        assert_eq!(prompt.scroll, 1);
+
+        assert!(prompt.handle_key(key(KeyCode::Char('y'))).is_some());
+        assert!(prompt.is_open());
+        assert!(!prompt.expanded());
+        assert_eq!(prompt.scroll, 0);
+        assert!(prompt.custom_body.is_none());
+    }
+
+    #[test]
+    fn deny_editor_and_caret_stay_pinned_on_an_overflowing_prompt() {
+        let mut prompt = long_prompt();
+        for _ in 0..3 {
+            prompt.handle_key(key(KeyCode::Char('j')));
+        }
+        let offset = prompt.scroll;
+        prompt.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(prompt.state, PromptState::DenyEditing);
+        assert_eq!(prompt.scroll, offset);
+
+        let (screen, caret) = render_prompt(&mut prompt, RENDER_WIDTH, RENDER_HEIGHT);
+        assert!(caret.is_some(), "the deny editor caret must stay visible");
+        assert!(screen.contains("guide"), "{screen}");
+        assert!(screen.contains("Enter"), "{screen}");
+        assert!(screen.contains("Cancel"), "{screen}");
+        assert!(screen.contains("lines "), "{screen}");
+        let caret = caret.unwrap();
+        assert!(caret.y >= 2, "caret must sit below the top chrome: {caret:?}");
+    }
+
+    #[test]
+    fn height_never_exceeds_max_bottom() {
+        let mut prompt = long_prompt();
+        prompt.handle_key(key(KeyCode::Char('e')));
+        for max_bottom in [4, 8, 12, 16] {
+            assert!(prompt.height(RENDER_WIDTH, max_bottom) <= max_bottom);
+        }
     }
 }

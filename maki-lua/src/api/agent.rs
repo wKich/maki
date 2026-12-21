@@ -3792,6 +3792,7 @@ mod tests {
             tool: ToolKey::native(ASKING_TOOL),
             scopes: Vec::new(),
             reason: None,
+            input: serde_json::Value::Null,
         }
     }
 

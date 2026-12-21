@@ -863,6 +863,9 @@ pub enum AgentEvent {
         /// Why a plugin escalated this call to the user, if one did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// The tool input the call is asking about, for the TUI prompt view.
+        #[serde(default)]
+        input: serde_json::Value,
     },
     /// A `permission.prompt` layer allowed a call that would have prompted.
     /// The prompt is where the user learns what the agent is about to do, so

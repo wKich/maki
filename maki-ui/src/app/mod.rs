@@ -10,6 +10,7 @@ mod commands;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
+mod permission_view;
 mod plan_form;
 mod queue;
 mod session;
@@ -99,6 +100,7 @@ use image_paste::READING_CLIPBOARD_MSG;
 pub(crate) use mode::{Mode, PlanState};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
+use permission_view::PermissionViewState;
 #[cfg(test)]
 use plan_form::PlanAction;
 use plan_form::PlanAnswers;
@@ -575,6 +577,8 @@ pub struct App {
     pub(super) permission_prompt: PermissionPrompt,
     pub(super) permissions_picker: PermissionsPicker,
     pub(super) plan_form: PlanForm,
+    pub(super) permission_view: PermissionViewState,
+    pub(super) terminal_area: Rect,
     pub(super) status_bar: StatusBar,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
@@ -819,6 +823,8 @@ impl App {
             input_rules: Watch::seeded(input_rules),
             input_rules_reader,
             plan_answers: PlanAnswers::default(),
+            permission_view: PermissionViewState::default(),
+            terminal_area: Rect::default(),
             pending_actions: Vec::new(),
             typeahead: Typeahead::default(),
             restore_event_tx: None,
@@ -831,6 +837,10 @@ impl App {
         // `--yolo` until its own meta is read back here.
         app.apply_stored_permissions(&app.state.session.meta);
         app
+    }
+
+    pub(crate) fn set_terminal_area(&mut self, area: Rect) {
+        self.terminal_area = area;
     }
 
     pub(crate) fn main_chat(&mut self) -> &mut Chat {
@@ -2856,6 +2866,7 @@ impl App {
             | self.poll_input_rules()
             | Dirty::from(self.input_box.poll_decor())
             | self.tick_plan()
+            | self.tick_permission_view()
             | self.tick_file_picker()
             | self.tick_input_changed()
             | self.tick_background_moves()
@@ -2936,6 +2947,7 @@ impl App {
             self.chats[self.active_chat].cadence(),
             // A Ctrl+B reply wakes nothing, so the loop polls until it is in.
             Cadence::when(!self.background_moves.pending.is_empty(), Cadence::PENDING),
+            Cadence::when(self.permission_view.has_pending(), Cadence::PENDING),
         ])
     }
 

@@ -172,7 +172,7 @@ impl App {
         let panel_height: u16 = panel_reqs.iter().map(|(_, h)| *h).sum();
         let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
         let bottom_height = if self.permission_prompt.is_open() {
-            self.permission_prompt.height(inner.width).min(max_bottom)
+            self.permission_prompt.height(inner.width, max_bottom)
         } else if self.pack_review.is_open() {
             self.pack_review.height(inner.width).min(max_bottom)
         } else if below_active {
@@ -539,6 +539,34 @@ impl App {
         }
     }
 
+    pub(super) fn permission_prompt_metrics(&self, area: Rect) -> (u16, u16) {
+        let layout = self.compute_layout(area);
+        let outer_width = layout.bottom_area.width;
+        let inner_width = outer_width.saturating_sub(2);
+        let inner_height = layout
+            .msg_area
+            .height
+            .saturating_add(layout.bottom_area.height);
+        let max_bottom = inner_height.saturating_sub(MIN_CHAT_ROWS);
+        let available_rows = self
+            .permission_prompt
+            .available_rows(outer_width, max_bottom);
+        (inner_width, available_rows)
+    }
+
+    /// Layout geometry for tests: `(msg_area, bottom_area, status_area,
+    /// input_area, splits)`.
+    #[cfg(test)]
+    pub(super) fn layout_geometry(&self, area: Rect) -> (Rect, Rect, Rect, Rect, SplitLayout) {
+        let layout = self.compute_layout(area);
+        (
+            layout.msg_area,
+            layout.bottom_area,
+            layout.status_area,
+            layout.input_area,
+            layout.splits,
+        )
+    }
     fn lua_hint_line(&self) -> Option<Line<'static>> {
         let spans: Vec<_> = self
             .hints

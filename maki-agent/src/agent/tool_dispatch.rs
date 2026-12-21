@@ -1235,6 +1235,7 @@ async fn gate(
     let decision = ctx.permissions.enforce(
         tool,
         scopes,
+        input,
         ctx.session_id.as_ref(),
         &ctx.event_tx,
         user_response_rx,

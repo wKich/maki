@@ -41,6 +41,9 @@ pub(crate) const PLAN_FORM_SLOT: &str = "ui.plan_form";
 /// Fired just before the plan form opens. The default answers with the
 /// built-in rows.
 pub(crate) const PLAN_FORM_ACTIONS_SLOT: &str = "ui.plan_form.actions";
+/// Fired when the permission prompt draws or its layout changes, to format
+/// the prompt body. The default answers with the built-in body.
+pub(crate) use crate::permission_view::PERMISSION_PROMPT_VIEW_SLOT;
 
 const SEAM: &str = "slot";
 
@@ -610,6 +613,87 @@ pub(crate) async fn run_host_chain_with(
         .map(Some)
 }
 
+type LayerArgs = Arc<dyn Fn(&Lua, &SlotLayer) -> LuaResult<MultiValue> + Send + Sync>;
+
+#[derive(Clone)]
+struct SyncChain {
+    lua: Lua,
+    name: Arc<str>,
+    default: Function,
+    layers: Arc<[SlotLayer]>,
+    args_for: LayerArgs,
+}
+
+fn make_sync_prev(chain: &SyncChain, idx: usize, state: &PrevCell) -> LuaResult<Function> {
+    let owned = chain.clone();
+    let state = Arc::clone(state);
+    chain.lua.create_function(move |_, _: MultiValue| {
+        match take_state(&state, PrevState::Running) {
+            PrevState::Armed => {
+                let result = invoke_chain_sync(owned.clone(), idx - 1);
+                set_state(&state, PrevState::Done(result.clone()));
+                result
+            }
+            prior => {
+                let what = match prior {
+                    PrevState::Expired => "expired",
+                    _ => "already consumed",
+                };
+                set_state(&state, prior);
+                Err(mlua::Error::runtime(format!(
+                    "prev for slot '{}' {what}",
+                    owned.name
+                )))
+            }
+        }
+    })
+}
+
+fn invoke_chain_sync(chain: SyncChain, idx: usize) -> LuaResult<MultiValue> {
+    let Some(layer) = idx.checked_sub(1).map(|i| chain.layers[i].clone()) else {
+        return chain.default.call(MultiValue::new());
+    };
+    let state: PrevCell = Arc::new(Mutex::new(PrevState::Armed));
+    let prev = make_sync_prev(&chain, idx, &state)?;
+    let mut args = (chain.args_for)(&chain.lua, &layer)?;
+    args.push_front(Value::Function(prev));
+    layer.func.call::<MultiValue>(args)
+}
+
+/// [`run_host_chain_with`] for a rendering seam that must stay synchronous: a
+/// layer that yields throws instead of parking, and the whole chain is one
+/// bounded call. {args_for} builds each layer's arguments, so layers with
+/// different permissions see different views.
+pub(crate) fn run_host_chain_sync_with(
+    lua: &Lua,
+    name: &str,
+    default: Function,
+    args_for: impl Fn(&Lua, &SlotLayer) -> LuaResult<MultiValue> + Send + Sync + 'static,
+    allow_layer: &dyn Fn(&SlotLayer, &str) -> bool,
+) -> LuaResult<Option<MultiValue>> {
+    let Some((_, _, _, found)) = snapshot(lua, name) else {
+        return Ok(None);
+    };
+    let layers: Vec<SlotLayer> = found
+        .iter()
+        .filter(|layer| allow_layer(layer, name))
+        .cloned()
+        .collect();
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    let layers: Arc<[SlotLayer]> = layers.into();
+    let len = layers.len();
+    let chain = SyncChain {
+        lua: lua.clone(),
+        name: Arc::from(name),
+        default,
+        layers,
+        args_for: Arc::new(args_for),
+    };
+    invoke_chain_sync(chain, len).map(Some)
+}
+
 /// The plugins layering {name}, for a log line about a chain that failed as a
 /// whole and cannot name the layer that did it.
 pub(crate) fn layer_plugins(lua: &Lua, name: &str) -> String {
@@ -814,6 +898,14 @@ pub(crate) fn parse_capability(
 /// and records no rule, and an escalated call (`ask`) is never offered to a
 /// layer. It costs what a layer on the same call does. See
 /// [Hooks](/docs/hooks/#permission-prompt).
+///
+/// `ui.permission_prompt` formats the body of the permission prompt. A layer
+/// takes `function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }`,
+/// or defers with `nil` or `prev(req, ctx)`. The chain is synchronous, has
+/// 500 ms and falls back to the built-in body on failure. `session_read`
+/// gates `input`, `scopes` and `allow_scopes`. Without it `req.redacted` is
+/// `true` and maki warns once. See
+/// [`maki.ui`](/docs/lua-api/#maki-ui-permission-prompt-body).
 ///
 /// Wrapping a slot another plugin declared steers a chain that plugin's
 /// callers trust, so it costs whatever the owner priced it at in

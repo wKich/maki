@@ -169,8 +169,20 @@ Server names may hold letters, digits and hyphens. Tool names may also hold unde
 
 `s`, `a`, `A`, `d` and `D` ask for a second key: `Enter` or `y` confirms, any other key cancels.
 
-In a folder you have not [trusted](/docs/folder-trust/#in-an-untrusted-folder),
-`a` and `d` last for the session.
+Long prompt bodies scroll while the header, notices and answer hints stay
+visible. `j`/`k`, `PageUp`/`PageDown` and `Home`/`End` move the body. `e`
+toggles between the collapsed preview and the expanded body. None of these
+keys answer or cancel the request.
+
+A plugin can replace the body's presentation through the
+[`ui.permission_prompt` slot](/docs/hooks/#permission-prompt-body). Decisions,
+answer keys, confirmations, deny editing and layout remain host-owned, and
+the slot only affects the TUI.
+
+The keys are the same in a folder you have not
+[trusted](/docs/folder-trust/#in-an-untrusted-folder), even one with no `.maki`
+files. There `a` and `d` last for the session instead of reaching
+`.maki/permissions.toml`.
 
 When nobody can answer, a call that would prompt is denied. This happens with
 `maki -p` and in [background subagents](/docs/lua-api/#maki-agent-session) that a

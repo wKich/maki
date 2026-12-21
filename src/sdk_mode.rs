@@ -1936,6 +1936,7 @@ mod tests {
                 tool: ToolKey::parse(TEST_TOOL).unwrap(),
                 scopes: Vec::new(),
                 reason: None,
+                input: serde_json::Value::Null,
             },
             subagent: None,
             run_id: 0,

@@ -69,7 +69,8 @@ use crate::api::plan::{
 };
 use crate::api::slot::{
     ChainPolicy, LayerCost, LayeredTools, Observer, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
-    PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
+    PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_sync_with,
+    run_host_chain_with,
 };
 use crate::api::tool::{
     DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply,
@@ -79,7 +80,7 @@ use crate::api::transcript::{
     TranscriptCtx, TranscriptLayoutReply, TranscriptRow, TranscriptViewReader, TranscriptViewStore,
     TranscriptViewWriter, clear_plugin_views, run_layout,
 };
-use crate::api::ui::buf::{BufHandle, BufferStore};
+use crate::api::ui::buf::{BufHandle, BufferStore, buf_from_reply};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
 use crate::api::ui::{HintStore, WinStore, clear_session_hints, publish_hint_snapshot};
 use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
@@ -95,6 +96,9 @@ use crate::api::{Owner, create_maki_global};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind, MovedEnd};
 use crate::compact::{CompactRun, CompactState, run_compact};
 use crate::docs_render;
+use crate::permission_view::{
+    PERMISSION_PROMPT_VIEW_SLOT, PermissionPromptBody, PermissionPromptViewRequest,
+};
 use crate::error::PluginError;
 use crate::hook::AGENT_SLOT_COST;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
@@ -192,6 +196,10 @@ const FINAL_DRAIN_BUDGET: usize = 256;
 /// from. Two budgets would add up to a host worst case no reader of either
 /// constant could predict.
 pub const PLAN_FORM_SLOT_DEADLINE: Duration = Duration::from_secs(5);
+/// Wall clock a `ui.permission_prompt` chain gets to draw one body. A prompt
+/// paints while the user is waiting to answer, so the callback must be quick
+/// and synchronous; past this the host keeps its built-in body.
+pub const PERMISSION_PROMPT_VIEW_DEADLINE: Duration = Duration::from_millis(500);
 /// What layering either `ui.plan_form*` chain costs. A layer decides what the
 /// menu says and what pressing Enter on a row does, up to a build-mode turn
 /// with every tool behind it, and it can keep a built-in row's wording while
@@ -533,6 +541,13 @@ pub enum Request {
         rows: Vec<PlanFormRow>,
         /// The menu to draw, or `None` when a layer took the form over.
         reply: oneshot::Sender<Option<PlanMenu>>,
+    },
+    /// Fires the `ui.permission_prompt` chain for one permission prompt view.
+    /// Only sent when the slot has layers.
+    PermissionPromptView {
+        req: PermissionPromptViewRequest,
+        /// The replacement body, or `None` to keep the built-in body.
+        reply: oneshot::Sender<Option<PermissionPromptBody>>,
     },
     ComputeHeader {
         plugin: Arc<str>,
@@ -5603,6 +5618,166 @@ async fn run_hook(
     }
 }
 
+fn permission_view_redacted_warning(plugin: &str) -> String {
+    let needed = [Permission::SessionRead];
+    format!(
+        "plugin {plugin}: its layer on '{PERMISSION_PROMPT_VIEW_SLOT}' sees no request input or scopes, it needs {}. {}",
+        quoted_list(&needed),
+        grant_hint(&needed)
+    )
+}
+
+fn permission_view_request_table(
+    lua: &Lua,
+    req: &PermissionPromptViewRequest,
+    content: bool,
+) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("tool", req.tool.as_str())?;
+    t.set("tool_id", req.tool_id.as_str())?;
+    t.set("reason", req.reason.as_deref())?;
+    t.set("subagent_id", req.subagent_id.as_deref())?;
+    t.set("task_id", req.task_id.as_deref())?;
+    t.set("session_id", req.session_id.as_str())?;
+    t.set("queued", req.queued)?;
+    t.set("project_answers", req.project_answers)?;
+    t.set("project_trusted", req.project_trusted)?;
+    t.set("redacted", !content)?;
+    if content {
+        t.set("input", json_to_lua(lua, &req.input)?)?;
+        t.set(
+            "scopes",
+            lua.create_sequence_from(req.scopes.iter().map(String::as_str))?,
+        )?;
+        t.set(
+            "allow_scopes",
+            lua.create_sequence_from(req.allow_scopes.iter().map(String::as_str))?,
+        )?;
+    }
+    Ok(t)
+}
+
+fn permission_view_ctx_table(lua: &Lua, req: &PermissionPromptViewRequest) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("width", req.width)?;
+    t.set("available_rows", req.available_rows)?;
+    t.set("expanded", req.expanded)?;
+    t.set("reason", req.layout_reason.as_str())?;
+    Ok(t)
+}
+
+fn permission_view_body(value: Option<LuaValue>) -> Option<Vec<SnapshotLine>> {
+    match value {
+        None | Some(LuaValue::Nil) | Some(LuaValue::Function(_)) => None,
+        Some(value) => match buf_from_reply(&value) {
+            Some(buf) => Some(buf.read().as_ref().clone()),
+            None => {
+                tracing::warn!(
+                    slot = PERMISSION_PROMPT_VIEW_SLOT,
+                    returned = value.type_name(),
+                    "permission prompt view answered off contract, keeping the built-in body"
+                );
+                None
+            }
+        },
+    }
+}
+
+/// Fires `ui.permission_prompt` for one prompt view, synchronously inside a
+/// bounded scope. Every failure, including a layer that yields or passes the
+/// deadline, answers `None` so the host draws the built-in body.
+async fn permission_prompt_view(
+    lua: &Lua,
+    plugins: &PluginMap,
+    gate: &Rc<InflightGate>,
+    req: PermissionPromptViewRequest,
+) -> Option<PermissionPromptBody> {
+    let generation = req.generation;
+    let deadline = Instant::now() + PERMISSION_PROMPT_VIEW_DEADLINE;
+    let content: Arc<HashMap<Arc<str>, bool>> = Arc::new(
+        plugins
+            .borrow()
+            .iter()
+            .map(|(plugin, owner)| {
+                (
+                    Arc::clone(plugin),
+                    owner.permissions.is_allowed(Permission::SessionRead),
+                )
+            })
+            .collect(),
+    );
+    let req = Arc::new(req);
+    let run = async {
+        let builtin = req.builtin_body.clone();
+        let default = lua.create_function(move |lua, _: MultiValue| {
+            let buf = Arc::new(SharedBuf::new());
+            buf.set_lines(builtin.clone());
+            lua.create_userdata(BufHandle::foreign(buf))
+        })?;
+        let request = Arc::clone(&req);
+        let content = Arc::clone(&content);
+        let args_for = move |lua: &Lua, layer: &SlotLayer| {
+            let permitted = content.get(&layer.plugin).copied().unwrap_or(false)
+                && layer
+                    .ceiling
+                    .as_ref()
+                    .is_none_or(|ceiling| ceiling.0.is_allowed(Permission::SessionRead));
+            if !permitted {
+                let plugin = layer.plugin.clone();
+                warn_plugin_once(lua, &plugin, PERMISSION_PROMPT_VIEW_SLOT, || {
+                    permission_view_redacted_warning(&plugin)
+                });
+            }
+            let req_table = permission_view_request_table(lua, &request, permitted)?;
+            let ctx_table = permission_view_ctx_table(lua, &request)?;
+            Ok(MultiValue::from_vec(vec![
+                LuaValue::Table(req_table),
+                LuaValue::Table(ctx_table),
+            ]))
+        };
+        let chain = run_host_chain_sync_with(
+            lua,
+            PERMISSION_PROMPT_VIEW_SLOT,
+            default,
+            args_for,
+            &|_, _| true,
+        );
+        match chain {
+            Ok(values) => Ok(permission_view_body(values.and_then(|values| values.into_iter().next()))),
+            Err(e) => {
+                tracing::warn!(
+                    slot = PERMISSION_PROMPT_VIEW_SLOT,
+                    plugins = %layer_plugins(lua, PERMISSION_PROMPT_VIEW_SLOT),
+                    error = %strip_traceback(&e),
+                    "permission prompt view chain failed, keeping the built-in body"
+                );
+                Ok(None)
+            }
+        }
+    };
+    let lines = match run_awaited(lua, gate, CancelToken::none(), deadline, run).await {
+        Ok(Ok(lines)) => lines,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                slot = PERMISSION_PROMPT_VIEW_SLOT,
+                error = %strip_traceback(&e),
+                "permission prompt view could not run"
+            );
+            None
+        }
+        Err(reason) => {
+            tracing::warn!(
+                slot = PERMISSION_PROMPT_VIEW_SLOT,
+                plugins = %layer_plugins(lua, PERMISSION_PROMPT_VIEW_SLOT),
+                reason,
+                "permission prompt view abandoned, keeping the built-in body"
+            );
+            None
+        }
+    };
+    lines.map(|lines| PermissionPromptBody { generation, lines })
+}
+
 /// Fires `permission.prompt` for a call that would have prompted. The host
 /// default answers nothing, which is what leaves the call to the real prompt,
 /// and so does every layer failure: a broken layer costs the user a prompt,
@@ -6268,6 +6443,15 @@ pub fn spawn(
                                         handlers.unwrap_or_default(),
                                     );
                                 }
+                            });
+                        }
+                        Request::PermissionPromptView { req, reply } => {
+                            let lua = rt.lua.clone();
+                            let plugins = Rc::clone(&rt.plugins);
+                            let gate = Rc::clone(&gate);
+                            spawn_local(async move {
+                                let body = permission_prompt_view(&lua, &plugins, &gate, req).await;
+                                let _ = reply.send(body);
                             });
                         }
                         Request::RunCommand {

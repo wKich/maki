@@ -668,6 +668,45 @@ prompt. Under `maki -p` nobody can answer the prompt, so the call is denied. A
 layer needs the same permissions as a `tool.<name>.input` layer, see the
 [price table](#rules).
 
+### Permission prompt body
+
+`ui.permission_prompt` formats only the body of the TUI permission prompt.
+The default is the built-in body: the requested scopes and allow scopes. A
+layer takes `function(prev, req, ctx)` and returns a `Buf` or
+`{ body = Buf }` to replace the body, or nothing or `prev(req, ctx)` to
+defer:
+
+```lua
+maki.api.set_slot("ui.permission_prompt", function(prev, req, ctx)
+  if req.redacted then
+    return prev(req, ctx)
+  end
+  local body = maki.ui.buf({ scratch = true })
+  body:line(string.format("%s (%d queued)", req.tool, req.queued))
+  body:line(table.concat(req.scopes, ", "))
+  return body
+end)
+```
+
+`req` is read-only and carries `tool`, `tool_id`, `reason`, `subagent_id`,
+`task_id`, `session_id`, `queued`, `project_answers`, `project_trusted` and
+`redacted`. With `session_read` it also carries `input`, `scopes` and
+`allow_scopes`. Without `session_read` those content fields are withheld,
+`redacted` is `true`, and maki warns once for that plugin.
+
+`ctx` carries `width` (body columns), `available_rows`, `expanded` and
+`reason`, one of `"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`.
+The callback runs synchronously on the Lua thread and must not await. It has
+500 ms to answer. A throw, invalid return, timeout or yielded call falls back
+to the built-in body for that request.
+
+Custom bodies render only inside the host-owned viewport. Header, notices,
+answer hints, scroll and expand keys, answer keys, confirmations, deny
+editing, queueing and panel layout stay host-owned. The slot applies only to
+the TUI: ACP, SDK, headless and print permission behavior and session files
+are unchanged. Layering costs no permission. Only content fields need
+`session_read`.
+
 ## Plugin slots
 
 A plugin can define an extension point of its own with

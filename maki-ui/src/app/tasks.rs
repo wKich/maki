@@ -1017,6 +1017,7 @@ mod tests {
             tool: ToolKey::native(SLOW_TOOL),
             scopes: vec![],
             reason: None,
+            input: serde_json::Value::Null,
         }));
         assert!(app.permission_prompt.is_open());
 
@@ -1060,6 +1061,7 @@ mod tests {
                     tool: ToolKey::native(SUB_TOOL),
                     scopes: vec![],
                     reason: None,
+                    input: serde_json::Value::Null,
                 },
             );
         }

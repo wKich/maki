@@ -56,14 +56,15 @@ use maki_config::{
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
-    probed_event_handle, runtime, set_mode,
+    probed_event_handle, probed_event_handle_layering_permission_prompt, runtime, set_mode,
 };
 use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
     InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
     LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
-    Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
-    Split, TextEdit, UiAction, WinCommand, WinEvent,
+    Permission, PermissionPromptBody, PermissionPromptViewRequest, PermissionViewAnswer,
+    PermissionViewReason, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry,
+    SessionEndReason, Split, TextEdit, UiAction, WinCommand, WinEvent,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -336,6 +337,7 @@ fn spawned_app(tab: OpenSession, permissions: Arc<PermissionManager>) -> App {
     );
     let (shared_queue, _rx, _notify_rx) = shared_queue::queue();
     app.queue.set_shared(shared_queue);
+    app.set_terminal_area(TEST_AREA);
     app
 }
 
@@ -4021,8 +4023,11 @@ fn open_deny_prompt(app: &mut App, scope: &str) {
     app.permission_prompt.push(
         IME_PROMPT_ID.into(),
         ToolKey::native(IME_TOOL),
+        serde_json::Value::Null,
         vec![scope.into()],
         None,
+        None,
+        "session".into(),
         ProjectAnswers::Saved,
         None,
     );
@@ -6219,6 +6224,7 @@ fn concurrent_subagent_permission_requests_are_each_answered() {
                 tool: ToolKey::native("bash"),
                 scopes: vec!["ls".into()],
                 reason: None,
+                input: serde_json::Value::Null,
             },
             subagent: Some(subagent_info_with_tx(parent, RESEARCH_NAME, Some(tx))),
             run_id: 1,
@@ -7465,6 +7471,7 @@ fn ask_permission(app: &mut App) {
         tool: ToolKey::native("bash"),
         scopes: vec!["ls".into()],
         reason: None,
+        input: serde_json::Value::Null,
     }));
 }
 
@@ -7479,6 +7486,7 @@ fn permission_request_reason_reaches_the_prompt() {
         tool: ToolKey::native("bash"),
         scopes: vec!["ls".into()],
         reason: Some(ASK_REASON.into()),
+        input: serde_json::Value::Null,
     }));
 
     assert!(app.permission_prompt.is_asking(FIRST_ASK));
@@ -8191,10 +8199,331 @@ pub(crate) fn ask_tool_permission(app: &mut App, tool: &str) {
     app.permission_prompt.push(
         "perm-1".into(),
         ToolKey::native(tool),
+        serde_json::Value::Null,
         vec!["execute".into()],
         None,
+        None,
+        "session".into(),
         ProjectAnswers::Saved,
         None,
+    );
+}
+
+const LONG_SCOPES: usize = 12;
+
+fn push_long_permission(app: &mut App, id: &str) {
+    app.permission_prompt.push(
+        id.into(),
+        ToolKey::native("read"),
+        serde_json::Value::Null,
+        (1..=LONG_SCOPES)
+            .map(|i| format!("/tmp/scope-{i:02}"))
+            .collect(),
+        None,
+        None,
+        "session".into(),
+        ProjectAnswers::Saved,
+        None,
+    );
+}
+
+fn body_lines(generation: u64, lines: &[&str]) -> PermissionPromptBody {
+    PermissionPromptBody {
+        generation,
+        lines: lines
+            .iter()
+            .map(|text| SnapshotLine::plain((*text).into()))
+            .collect(),
+    }
+}
+
+type ViewReply = tokio::sync::oneshot::Sender<Option<PermissionPromptBody>>;
+
+fn expect_view_request(probe: &RequestProbe) -> (PermissionPromptViewRequest, ViewReply) {
+    probe
+        .try_recv_permission_view()
+        .expect("the UI requests a permission prompt view")
+}
+
+#[test]
+fn the_event_handle_skips_lua_without_a_permission_prompt_layer() {
+    let (handle, probe) = probed_event_handle();
+    let req = PermissionPromptViewRequest {
+        generation: 3,
+        tool: "bash".into(),
+        tool_id: "call".into(),
+        input: serde_json::Value::Null,
+        scopes: vec!["execute".into()],
+        allow_scopes: vec![],
+        reason: None,
+        subagent_id: None,
+        task_id: None,
+        session_id: "session".into(),
+        queued: 0,
+        project_answers: "saved",
+        project_trusted: true,
+        width: 40,
+        available_rows: 4,
+        expanded: false,
+        layout_reason: PermissionViewReason::Open,
+        builtin_body: vec![SnapshotLine::plain("builtin".into())],
+    };
+    match handle.request_permission_prompt_view(req) {
+        PermissionViewAnswer::Builtin(body) => {
+            assert_eq!(body.generation, 3);
+            assert_eq!(body.lines[0].spans[0].text, "builtin");
+        }
+        PermissionViewAnswer::Pending(_) => panic!("no layer must skip Lua"),
+    }
+    assert!(probe.try_recv_permission_view().is_none());
+}
+
+#[test]
+fn the_prompt_requests_a_body_on_open_and_applies_the_reply() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let mut answers = answer_channel(&mut app);
+    ask_tool_permission(&mut app, "bash");
+
+    let (_, screen) = draw_to_buffer(&mut app);
+    assert!(buffer_text(&screen).contains("execute"), "built-in while waiting");
+
+    let _ = app.tick();
+    let (req, reply) = expect_view_request(&probe);
+    assert_eq!(req.tool, "bash");
+    assert_eq!(req.tool_id, "perm-1");
+    assert_eq!(req.layout_reason, PermissionViewReason::Open);
+    assert_eq!(req.session_id, "session");
+    assert!(req.width > 0);
+    assert!(req.available_rows > 0);
+    reply
+        .send(Some(body_lines(req.generation, &["custom body"])))
+        .unwrap();
+
+    assert_eq!(app.tick(), Dirty::YES);
+    let (_, screen) = draw_to_buffer(&mut app);
+    let screen = buffer_text(&screen);
+    assert!(screen.contains("custom body"), "{screen}");
+    assert!(!screen.contains("execute"), "{screen}");
+    assert!(screen.contains("Allow"), "{screen}");
+
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(answers.try_recv().unwrap(), allow_once("perm-1"));
+}
+
+#[test]
+fn view_requests_follow_resize_expand_theme_and_drop_stale_replies() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let _answers = answer_channel(&mut app);
+    ask_tool_permission(&mut app, "bash");
+
+    let _ = app.tick();
+    let (first, reply) = expect_view_request(&probe);
+    assert_eq!(first.layout_reason, PermissionViewReason::Open);
+    reply
+        .send(Some(body_lines(first.generation, &["v0"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("v0"));
+
+    press(&mut app, KeyCode::Char('e'));
+    let _ = app.tick();
+    let (expanded, reply) = expect_view_request(&probe);
+    assert_eq!(expanded.layout_reason, PermissionViewReason::Expand);
+    assert_ne!(expanded.generation, first.generation);
+    reply
+        .send(Some(body_lines(first.generation, &["stale body"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::NO);
+    assert!(rendered(&mut app).contains("v0"));
+    assert!(!rendered(&mut app).contains("stale body"));
+
+    app.terminal_area = Rect::new(0, 0, TEST_AREA.width - 10, TEST_AREA.height);
+    let _ = app.tick();
+    let (resized, reply) = expect_view_request(&probe);
+    assert_eq!(resized.layout_reason, PermissionViewReason::Resize);
+    assert_ne!(resized.width, expanded.width);
+    reply
+        .send(Some(body_lines(resized.generation, &["v2"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("v2"));
+
+    let old_theme = theme::current_theme_name();
+    theme::set(theme::load_by_name(&old_theme).unwrap());
+    let _ = app.tick();
+    let (themed, reply) = expect_view_request(&probe);
+    assert_eq!(themed.layout_reason, PermissionViewReason::Theme);
+    reply
+        .send(Some(body_lines(themed.generation, &["v3"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("v3"));
+
+    press(&mut app, KeyCode::Char('e'));
+    let _ = app.tick();
+    let (collapsed, reply) = expect_view_request(&probe);
+    assert_eq!(collapsed.layout_reason, PermissionViewReason::Collapse);
+    assert!(!collapsed.expanded);
+    reply
+        .send(Some(body_lines(collapsed.generation, &["v4"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("v4"));
+}
+
+#[test]
+fn a_failed_view_falls_back_to_the_builtin_body_and_never_blocks_answers() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let mut answers = answer_channel(&mut app);
+    ask_tool_permission(&mut app, "bash");
+
+    let _ = app.tick();
+    let (req, reply) = expect_view_request(&probe);
+    assert_eq!(req.layout_reason, PermissionViewReason::Open);
+    assert_eq!(app.tick(), Dirty::NO, "still waiting on the layer");
+    reply.send(None).unwrap();
+    assert_eq!(app.tick(), Dirty::NO, "built-in body stays as it was");
+    assert!(rendered(&mut app).contains("execute"));
+
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(answers.try_recv().unwrap(), allow_once("perm-1"));
+}
+
+#[test]
+fn custom_bodies_scroll_expand_and_answer_like_the_builtin_body() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let mut answers = answer_channel(&mut app);
+    push_long_permission(&mut app, "perm-1");
+
+    let _ = app.tick();
+    let (req, reply) = expect_view_request(&probe);
+    let lines: Vec<String> = (1..=LONG_SCOPES).map(|i| format!("custom-{i:02}")).collect();
+    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    reply
+        .send(Some(body_lines(req.generation, &line_refs)))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+
+    let screen = rendered(&mut app);
+    assert!(screen.contains("lines 1-"), "{screen}");
+    assert!(screen.contains("custom-01"), "{screen}");
+    assert!(!screen.contains("custom-12"), "{screen}");
+
+    for _ in 0..LONG_SCOPES {
+        press(&mut app, KeyCode::Char('j'));
+    }
+    let screen = rendered(&mut app);
+    assert!(screen.contains("custom-12"), "{screen}");
+    assert!(screen.contains("Allow"), "{screen}");
+    assert!(app.permission_prompt.is_open());
+
+    press(&mut app, KeyCode::Char('e'));
+    let _ = app.tick();
+    let (expand_req, _reply) = expect_view_request(&probe);
+    assert_eq!(expand_req.layout_reason, PermissionViewReason::Expand);
+    assert!(app.permission_prompt.expanded());
+    assert!(app.permission_prompt.is_open());
+
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(answers.try_recv().unwrap(), allow_once("perm-1"));
+}
+
+#[test]
+fn the_queue_front_advance_requests_a_new_body_and_ignores_old_replies() {
+    let (handle, probe) = probed_event_handle_layering_permission_prompt();
+    let mut app = test_app();
+    app.lua_event_handle = handle;
+    let mut answers = answer_channel(&mut app);
+    ask_tool_permission(&mut app, "bash");
+    app.permission_prompt.push(
+        "perm-2".into(),
+        ToolKey::native("read"),
+        serde_json::Value::Null,
+        vec!["/tmp/second".into()],
+        None,
+        None,
+        "session".into(),
+        ProjectAnswers::Saved,
+        None,
+    );
+
+    let _ = app.tick();
+    let (first, reply) = expect_view_request(&probe);
+    reply
+        .send(Some(body_lines(first.generation, &["first body"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(rendered(&mut app).contains("first body"));
+
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(answers.try_recv().unwrap(), allow_once("perm-1"));
+    assert!(app.permission_prompt.is_open());
+    let _ = app.tick();
+    let (second, reply) = expect_view_request(&probe);
+    assert_eq!(second.tool_id, "perm-2");
+    assert_eq!(second.layout_reason, PermissionViewReason::Open);
+    assert_ne!(second.generation, first.generation);
+    reply
+        .send(Some(body_lines(first.generation, &["stale first body"])))
+        .unwrap();
+    assert_eq!(app.tick(), Dirty::NO);
+    assert!(!rendered(&mut app).contains("stale first body"));
+    assert!(rendered(&mut app).contains("/tmp/second"));
+}
+
+#[test]
+fn an_unlayered_prompt_never_asks_the_event_handle() {
+    let mut app = test_app();
+    let probe = {
+        let (handle, probe) = probed_event_handle();
+        app.lua_event_handle = handle;
+        probe
+    };
+    ask_tool_permission(&mut app, "bash");
+    let _ = app.tick();
+    assert!(probe.try_recv_permission_view().is_none());
+    assert!(rendered(&mut app).contains("execute"));
+}
+
+#[test]
+fn an_expanded_permission_prompt_keeps_the_chat_floor() {
+    let mut app = test_app();
+    push_long_permission(&mut app, "perm-1");
+    press(&mut app, KeyCode::Char('e'));
+    assert!(app.permission_prompt.expanded());
+
+    let (msg, bottom, status, _input, _splits) = app.layout_geometry(TEST_AREA);
+    assert!(msg.height >= MIN_CHAT_ROWS, "chat floor must hold");
+    assert!(bottom.height + msg.height + status.height <= TEST_AREA.height);
+}
+
+#[test]
+fn the_deny_editor_caret_stays_on_screen_under_an_overflowing_prompt() {
+    let mut app = test_app();
+    let mut answers = answer_channel(&mut app);
+    push_long_permission(&mut app, "perm-1");
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.permission_prompt.is_open());
+
+    let (caret, buffer) = draw_to_buffer(&mut app);
+    let caret = caret.expect("deny editor caret on screen");
+    assert!(buffer.cell(caret).is_some());
+    assert!(buffer_text(&buffer).contains("guide"));
+    assert!(answers.try_recv().is_err());
+
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        TaggedAnswer::new("perm-1", PermissionAnswer::DenyWithGuidance("y".into())).encode()
     );
 }
 
@@ -11595,8 +11924,11 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
     app.permission_prompt.push(
         "perm-1".into(),
         maki_config::ToolKey::native("bash"),
+        serde_json::Value::Null,
         vec!["ls".into()],
         None,
+        None,
+        "session".into(),
         ProjectAnswers::Saved,
         None,
     );
@@ -12036,8 +12368,11 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
     app.permission_prompt.push(
         "id".into(),
         maki_config::ToolKey::Wildcard,
+        serde_json::Value::Null,
         vec![],
         None,
+        None,
+        "session".into(),
         ProjectAnswers::Saved,
         None,
     );
@@ -13529,6 +13864,7 @@ fn a_moved_subagent_asking_after_its_turn_ended_gets_its_answer() {
             tool: ToolKey::native("bash"),
             scopes: vec!["ls".into()],
             reason: None,
+            input: serde_json::Value::Null,
         },
     );
     assert!(app.permission_prompt.is_open());
@@ -13553,6 +13889,7 @@ fn esc_cannot_cancel_the_turn_over_a_moved_subagents_ask() {
             tool: ToolKey::native("bash"),
             scopes: vec!["ls".into()],
             reason: None,
+            input: serde_json::Value::Null,
         },
     );
 

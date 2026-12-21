@@ -24,7 +24,9 @@ use tokio::time::{timeout, timeout_at};
 use crate::agent_autocmd::HostEvent;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
-use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
+use crate::api::slot::{
+    LayeredTools, PERMISSION_PROMPT_VIEW_SLOT, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT,
+};
 use crate::api::ui::marks::InputRulesReader;
 use crate::api::util::command::{
     HintReader, LuaCommandReader, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
@@ -32,6 +34,9 @@ use crate::api::util::command::{
 use crate::background::BackgroundTasks;
 use crate::error::PluginError;
 use crate::pack::{DiscoveredPackage, Interaction};
+use crate::permission_view::{
+    PermissionPromptBody, PermissionPromptViewRequest, PermissionViewAnswer,
+};
 use crate::plugin_permissions::{
     MANIFEST_FILE, PluginPermissions, Requested, check_plugin_compatibility,
     load_plugin_granted_providers, load_plugin_permissions,
@@ -1154,6 +1159,38 @@ impl EventHandle {
     pub fn plan_form_layered(&self) -> bool {
         self.layered.layers_surface(PLAN_FORM_SLOT)
             || self.layered.layers_surface(PLAN_FORM_ACTIONS_SLOT)
+    }
+
+    /// Whether a plugin is layering `ui.permission_prompt`. False on a stock
+    /// install, where the prompt draws its built-in body without touching Lua.
+    pub fn permission_prompt_layered(&self) -> bool {
+        self.layered.layers_surface(PERMISSION_PROMPT_VIEW_SLOT)
+    }
+
+    /// Asks the `ui.permission_prompt` chain for the prompt body described by
+    /// {req}. Without a layer the host's own body snapshot comes straight
+    /// back. With layers, the receiver answers `None` when a layer failed and
+    /// the built-in body should stay.
+    pub fn request_permission_prompt_view(
+        &self,
+        req: PermissionPromptViewRequest,
+    ) -> PermissionViewAnswer {
+        let builtin = PermissionPromptBody {
+            generation: req.generation,
+            lines: req.builtin_body.clone(),
+        };
+        if !self.permission_prompt_layered() {
+            return PermissionViewAnswer::Builtin(builtin);
+        }
+        let (reply, rx) = oneshot::channel();
+        if self
+            .prio_tx
+            .send(Request::PermissionPromptView { req, reply })
+            .is_err()
+        {
+            return PermissionViewAnswer::Builtin(builtin);
+        }
+        PermissionViewAnswer::Pending(rx)
     }
 
     /// Runs the handler behind a plugin row of {session}'s plan form, named

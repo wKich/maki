@@ -857,6 +857,7 @@ impl PermissionManager {
         &self,
         tool: &ToolKey,
         scopes: &PermissionScopes,
+        input: &serde_json::Value,
         session: Option<&SessionRef>,
         event_tx: &EventSender,
         user_response_rx: Option<&AsyncMutex<UnboundedReceiver<String>>>,
@@ -960,6 +961,7 @@ impl PermissionManager {
             tool: t2.clone(),
             scopes: s2.clone(),
             reason: ask.map(str::to_owned),
+            input: input.clone(),
         });
         // Only the answer naming this ask may be applied. Anything else is a
         // leftover from a cancelled or reassigned ask, so it is dropped and the
@@ -1359,6 +1361,7 @@ mod tests {
             .enforce(
                 &ToolKey::native(BASH_TOOL),
                 &PermissionScopes::single("cargo test".to_owned()),
+                &serde_json::Value::Null,
                 None,
                 &EventSender::new(event_tx, 0),
                 None,
@@ -1390,6 +1393,7 @@ mod tests {
             .enforce(
                 &ToolKey::native(BASH_TOOL),
                 &PermissionScopes::single("cargo test".to_owned()),
+                &serde_json::Value::Null,
                 None,
                 &EventSender::new(event_tx, 0),
                 Some(&answers),
@@ -1645,6 +1649,7 @@ mod tests {
         mgr.enforce(
             &ToolKey::native(READ_TOOL),
             &PermissionScopes::single(path.to_string_lossy().into_owned()),
+            &serde_json::Value::Null,
             session,
             &guard.sender(0),
             None,
@@ -2200,6 +2205,7 @@ mod tests {
         mgr.enforce(
             &ToolKey::native(BASH_TOOL),
             &PermissionScopes::single(scope.to_owned()),
+            &serde_json::Value::Null,
             None,
             event_tx,
             Some(answers),
@@ -3097,6 +3103,7 @@ mod tests {
         mgr.enforce(
             &ToolKey::native(BASH_TOOL),
             &crate::tools::PermissionScopes::single(LAYER_SCOPE.to_owned()),
+            &serde_json::Value::Null,
             None,
             &guard.sender(0),
             None,

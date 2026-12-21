@@ -1652,6 +1652,46 @@ lua_table! {
     /// undoing the delete of a chip shows its raw text. Marks stay with their
     /// draft across chat switches, go away when the plugin unloads, and are
     /// not saved.
+    ///
+    /// ### Permission prompt body
+    ///
+    /// The `ui.permission_prompt` slot formats the body of the permission
+    /// prompt. Its default is the built-in body, a `Buf` with the requested
+    /// scopes and allow scopes. A layer takes
+    /// `function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }` to
+    /// replace the body, or nothing or `prev(req, ctx)` to defer. The body
+    /// renders only inside the host-owned viewport. The header, notices,
+    /// hints, scroll and expand keys, answer keys, confirmations, deny editor,
+    /// queue and panel layout stay host-owned. Custom views apply only to the
+    /// TUI and do not change ACP, SDK, headless, print, session files or
+    /// permission decisions.
+    ///
+    /// `req` is read-only and carries `tool`, `tool_id`, `reason`,
+    /// `subagent_id`, `task_id`, `session_id`, `queued`, `project_answers`,
+    /// `project_trusted` and `redacted`. With `session_read` it also carries
+    /// `input`, `scopes` and `allow_scopes`. Without `session_read` those
+    /// fields are withheld, `redacted` is `true`, and maki warns once for the
+    /// plugin. Structural metadata remains available either way.
+    ///
+    /// `ctx` carries `width` (body columns), `available_rows`, `expanded` and
+    /// `reason`: `"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`.
+    /// The chain runs synchronously on the Lua thread and must not await. It
+    /// has 500 ms to answer. A throw, invalid return, timeout or yielded call
+    /// falls back to the built-in body for that request and never blocks an
+    /// answer. Layering costs no permission. Only content fields need
+    /// `session_read`.
+    ///
+    /// ```lua
+    /// maki.api.set_slot("ui.permission_prompt", function(prev, req, ctx)
+    ///   if req.redacted then
+    ///     return prev(req, ctx)
+    ///   end
+    ///   local body = maki.ui.buf({ scratch = true })
+    ///   body:line(string.format("%s (%d queued)", req.tool, req.queued))
+    ///   body:line(table.concat(req.scopes, ", "))
+    ///   return body
+    /// end)
+    /// ```
     extend "maki.ui" => pub(crate) fn add_ui_fns(), DOCS [
         buf, theme_color, theme_style, highlight, markdown, humantime, terminal_size,
         display_width, truncate_text,

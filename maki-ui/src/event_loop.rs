@@ -1379,8 +1379,10 @@ impl<'t> EventLoop<'t> {
         for rt in &mut self.sessions {
             rt.app.background_elsewhere = running - rt.app.running_background_tasks().count();
         }
+        let area = self.terminal_area();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             if i == self.focused {
+                rt.app.set_terminal_area(area);
                 dirty |= rt.app.tick();
             } else {
                 rt.app.tick_background();

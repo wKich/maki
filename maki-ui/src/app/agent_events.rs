@@ -388,15 +388,21 @@ impl App {
                 tool,
                 scopes,
                 reason,
+                input,
             } => {
                 let project_answers =
                     ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
+                let task_id = self.chats[chat_idx].task_id().map(|id| id.to_string());
+                let session_id = self.state.session.id.to_string();
                 self.open_prompt(|app| {
                     app.permission_prompt.push(
                         id,
                         tool,
+                        input,
                         scopes,
                         subagent_id,
+                        task_id,
+                        session_id,
                         project_answers,
                         reason,
                     );

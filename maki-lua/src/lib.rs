@@ -16,6 +16,7 @@ mod key_lint;
 pub mod language;
 mod loader;
 mod pack;
+pub(crate) mod permission_view;
 pub(crate) mod plugin_permissions;
 mod runtime;
 pub mod session_snapshot;
@@ -59,6 +60,10 @@ pub use loader::{
     EventHandle, InitFiles, PERMISSION_NAME_WARNING, PluginHost, SKIPPED_PLUGIN_WARNING,
 };
 pub use maki_agent::SessionEndReason;
+pub use permission_view::{
+    PERMISSION_PROMPT_VIEW_SLOT, PermissionPromptBody, PermissionPromptViewRequest,
+    PermissionViewAnswer, PermissionViewReason,
+};
 pub use pack::{
     DeleteTarget, DiscoveredPackage, Discovery, InstallReport, Interaction, MANAGED_GROUP, Origin,
     PackCommand, PackContext, PackPlan, PackPreparation, PackReport, PlannedOp, UpdateOptions,
@@ -69,8 +74,9 @@ pub use plugin_permissions::{
     Missing, Permission, PluginPermissions, PluginReach, Requested, SENDS_PROMPT,
 };
 pub use runtime::{
-    KILL_GRACE, MAX_INFLIGHT_TOOLS, MoveOutcome, PLAN_FORM_SLOT_DEADLINE,
-    PLAN_ROW_HANDLER_DEADLINE, RestoreItem, RestoreReason, SLICE_WARN, WARM_TOOL_CAP,
+    KILL_GRACE, MAX_INFLIGHT_TOOLS, MoveOutcome, PERMISSION_PROMPT_VIEW_DEADLINE,
+    PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, RestoreItem, RestoreReason, SLICE_WARN,
+    WARM_TOOL_CAP,
 };
 pub use session_snapshot::{SessionQueueSnapshot, SessionSnapshot};
 
@@ -309,6 +315,21 @@ pub mod test_support {
             }
             None
         }
+
+        /// Next permission prompt view request and the handle to answer it.
+        pub fn try_recv_permission_view(
+            &self,
+        ) -> Option<(
+            crate::permission_view::PermissionPromptViewRequest,
+            oneshot::Sender<Option<crate::permission_view::PermissionPromptBody>>,
+        )> {
+            while let Ok(req) = self.0.lock().unwrap().try_recv() {
+                if let Request::PermissionPromptView { req, reply } = req {
+                    return Some((req, reply));
+                }
+            }
+            None
+        }
     }
 
     /// Fires {event} with {data} as given, for a payload no
@@ -363,6 +384,16 @@ pub mod test_support {
     pub fn probed_event_handle_layering_plan_form() -> (EventHandle, RequestProbe) {
         let (handle, probe) = probed_event_handle();
         (handle.layering(&[crate::api::slot::PLAN_FORM_SLOT]), probe)
+    }
+
+    /// [`probed_event_handle`] for a host with a plugin layering the
+    /// permission prompt body.
+    pub fn probed_event_handle_layering_permission_prompt() -> (EventHandle, RequestProbe) {
+        let (handle, probe) = probed_event_handle();
+        (
+            handle.layering(&[crate::permission_view::PERMISSION_PROMPT_VIEW_SLOT]),
+            probe,
+        )
     }
 
     /// Switches {reader}'s mode the way `maki.ui.set_mode` would.

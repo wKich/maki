@@ -1381,6 +1381,14 @@ and records no rule, and an escalated call (`ask`) is never offered to a
 layer. It costs what a layer on the same call does. See
 [Hooks](/docs/hooks/#permission-prompt).
 
+`ui.permission_prompt` formats the body of the permission prompt. A layer
+takes `function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }`,
+or defers with `nil` or `prev(req, ctx)`. The chain is synchronous, has
+500 ms and falls back to the built-in body on failure. `session_read`
+gates `input`, `scopes` and `allow_scopes`. Without it `req.redacted` is
+`true` and maki warns once. See
+[`maki.ui`](/docs/lua-api/#maki-ui-permission-prompt-body).
+
 Wrapping a slot another plugin declared steers a chain that plugin's
 callers trust, so it costs whatever the owner priced it at in
 `declare_slot`: the capabilities it named, every permission if it named
@@ -8151,6 +8159,46 @@ conceals or is atomic. Undo brings back the text without its marks, so
 undoing the delete of a chip shows its raw text. Marks stay with their
 draft across chat switches, go away when the plugin unloads, and are
 not saved.
+
+### Permission prompt body
+
+The `ui.permission_prompt` slot formats the body of the permission
+prompt. Its default is the built-in body, a `Buf` with the requested
+scopes and allow scopes. A layer takes
+`function(prev, req, ctx)` and returns a `Buf` or `{ body = Buf }` to
+replace the body, or nothing or `prev(req, ctx)` to defer. The body
+renders only inside the host-owned viewport. The header, notices,
+hints, scroll and expand keys, answer keys, confirmations, deny editor,
+queue and panel layout stay host-owned. Custom views apply only to the
+TUI and do not change ACP, SDK, headless, print, session files or
+permission decisions.
+
+`req` is read-only and carries `tool`, `tool_id`, `reason`,
+`subagent_id`, `task_id`, `session_id`, `queued`, `project_answers`,
+`project_trusted` and `redacted`. With `session_read` it also carries
+`input`, `scopes` and `allow_scopes`. Without `session_read` those
+fields are withheld, `redacted` is `true`, and maki warns once for the
+plugin. Structural metadata remains available either way.
+
+`ctx` carries `width` (body columns), `available_rows`, `expanded` and
+`reason`: `"open"`, `"resize"`, `"expand"`, `"collapse"` or `"theme"`.
+The chain runs synchronously on the Lua thread and must not await. It
+has 500 ms to answer. A throw, invalid return, timeout or yielded call
+falls back to the built-in body for that request and never blocks an
+answer. Layering costs no permission. Only content fields need
+`session_read`.
+
+```lua
+maki.api.set_slot("ui.permission_prompt", function(prev, req, ctx)
+  if req.redacted then
+    return prev(req, ctx)
+  end
+  local body = maki.ui.buf({ scratch = true })
+  body:line(string.format("%s (%d queued)", req.tool, req.queued))
+  body:line(table.concat(req.scopes, ", "))
+  return body
+end)
+```
 
 ---
 

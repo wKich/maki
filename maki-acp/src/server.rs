@@ -1306,6 +1306,7 @@ fn start_event_pump(
                     tool,
                     scopes,
                     reason,
+                    ..
                 } => {
                     let tool = tool.to_string();
                     let scope = format!("{tool}: {}", scopes.join(", "));
@@ -2123,6 +2124,7 @@ mod tests {
             tool: ToolKey::native(PERMISSION_TOOL),
             scopes: vec![PUMP_CWD.to_owned()],
             reason: None,
+            input: serde_json::Value::Null,
         }
     }
 
@@ -2253,6 +2255,7 @@ mod tests {
             .enforce(
                 &ToolKey::native(NEXT_TURN_TOOL),
                 &PermissionScopes::single(NEXT_TURN_SCOPE.to_owned()),
+                &serde_json::Value::Null,
                 None,
                 &event_tx,
                 Some(answer_rx),
@@ -2661,6 +2664,7 @@ mod tests {
                     tool: ToolKey::native(PERMISSION_TOOL),
                     scopes: vec![PUMP_CWD.to_owned()],
                     reason: reason.map(str::to_owned),
+                    input: serde_json::Value::Null,
                 })
                 .unwrap();
         })

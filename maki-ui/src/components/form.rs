@@ -8,6 +8,14 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 
 pub(crate) const FORM_WRAP: Wrap = Wrap { trim: false };
 
+pub(crate) fn form_block(t: &Theme, title: &str) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(t.panel_border)
+        .title_top(Line::from(title.to_string()).left_aligned())
+        .title_style(t.panel_title)
+}
+
 pub(crate) fn render_form(
     t: &Theme,
     title: &str,
@@ -16,11 +24,7 @@ pub(crate) fn render_form(
     lines: Vec<Line<'static>>,
     scroll: (u16, u16),
 ) -> Rect {
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(t.panel_border)
-        .title_top(Line::from(title.to_string()).left_aligned())
-        .title_style(t.panel_title);
+    let block = form_block(t, title);
 
     let inner = block.inner(area);
     let paragraph = Paragraph::new(lines)
