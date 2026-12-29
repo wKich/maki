@@ -3545,7 +3545,7 @@ mod tests {
     #[test]
     fn diff_lines_feed_buf_lines() {
         let lua = lua_with_ui(None);
-        lua.set_app_data(crate::api::ui::buf::BufferStore::new());
+        lua.set_app_data(crate::api::ui::buf::BufferStore::default());
         let scope = crate::runtime::TaskScope::detached(&lua);
         let _active = scope.enter();
         let lines: Table = lua

@@ -1080,7 +1080,7 @@ mod tests {
     #[test]
     fn buf_from_reply_takes_only_the_body_and_ignores_extra_fields() {
         let lua = test_lua();
-        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let handle = lua.app_data_mut::<BufferStore>().unwrap().create_live();
         let direct_buf = Arc::clone(&handle.buf);
         let ud = lua.create_userdata(handle).unwrap();
         let direct = buf_from_reply(&LuaValue::UserData(ud.clone())).unwrap();

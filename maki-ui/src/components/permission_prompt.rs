@@ -2,12 +2,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use crate::components::permission_body::{self, BodyOutput};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
 use maki_agent::{
     PermissionPromptDetails, PermissionPromptModel, PromptHighlight, PromptScopeRule, SnapshotLine,
 };
-use crate::components::permission_body::{self, BodyOutput};
 use maki_config::ToolKey;
 use maki_config::project::TrustState;
 use maki_lua::{PermissionPromptViewRequest, PermissionViewReason};
@@ -1629,7 +1629,11 @@ mod tests {
         assert_eq!(prompt.body_build_count(), 1);
         let _ = prompt.metrics(62, 20);
         let _ = prompt.metrics(62, 20);
-        assert_eq!(prompt.body_build_count(), 1, "metrics reads the cached body");
+        assert_eq!(
+            prompt.body_build_count(),
+            1,
+            "metrics reads the cached body"
+        );
         prompt
             .view_request(1, 40, 8, PermissionViewReason::Resize, 0, 0, theme_gen)
             .expect("view request");
@@ -1672,8 +1676,14 @@ mod tests {
         }
 
         let mut prompt = PermissionPrompt::new();
-        prompt.push_model(model("first", "echo one", "printf one"), ProjectAnswers::Saved);
-        prompt.push_model(model("second", "echo two", "printf two"), ProjectAnswers::Saved);
+        prompt.push_model(
+            model("first", "echo one", "printf one"),
+            ProjectAnswers::Saved,
+        );
+        prompt.push_model(
+            model("second", "echo two", "printf two"),
+            ProjectAnswers::Saved,
+        );
         let text = |req: &maki_lua::PermissionPromptViewRequest| -> String {
             req.builtin_body
                 .iter()
@@ -1689,7 +1699,10 @@ mod tests {
         assert!(text(&first).contains("display-only"));
         assert!(!text(&first).contains("printf two"));
 
-        assert_eq!(answer(&mut prompt, key(KeyCode::Char('y'))), Some(PermissionAnswer::AllowOnce));
+        assert_eq!(
+            answer(&mut prompt, key(KeyCode::Char('y'))),
+            Some(PermissionAnswer::AllowOnce)
+        );
         let second = prompt
             .view_request(2, 60, 8, PermissionViewReason::Open, 0, 0, theme_gen)
             .expect("second");

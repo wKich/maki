@@ -1216,8 +1216,8 @@ mod tests {
 
     use super::{
         CatalogAuth, CatalogData, CatalogMeta, CatalogTransport, EFFORT_OPTION, EndpointType,
-        MESSAGES_NPM, OFF_EFFORT, ProviderData, ProviderQuirks, SessionRef, StateDir, TOGGLE_OPTION,
-        apply_chat_effort, available_if_warm, parse_model, quirks_for,
+        MESSAGES_NPM, OFF_EFFORT, ProviderData, ProviderQuirks, SessionRef, StateDir,
+        TOGGLE_OPTION, apply_chat_effort, available_if_warm, parse_model, quirks_for,
     };
     use crate::model::{FactSources, Model, ModelEffort, ModelEntry, ModelInfo, ModelPricing};
     use crate::provider::Provider;

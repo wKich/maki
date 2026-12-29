@@ -20,8 +20,8 @@ use maki_agent::tools::{
     ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, PromptProjection, SharedBuf,
-    TextOutput, ToolOutput,
+    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, PromptProjection,
+    SharedBuf, TextOutput, ToolOutput,
 };
 use maki_config::{Effect, PermissionRule, ToolKey, ToolOutputLines};
 use maki_lua_macro::{lua_fn, lua_table};

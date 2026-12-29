@@ -10106,7 +10106,7 @@ mod tests {
             fn new(grants: &[(&str, PluginPermissions)]) -> Self {
                 let lua = Lua::new();
                 let watchdog = Watchdog::spawn(&lua, Arc::new(AtomicBool::new(false)));
-                lua.set_app_data(BufferStore::new());
+                lua.set_app_data(BufferStore::default());
                 lua.set_app_data(SlotStore::new(Arc::new(LayeredTools::default())));
                 let plugins = PluginMap::default();
                 for (name, permissions) in grants {

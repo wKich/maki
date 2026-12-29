@@ -345,6 +345,7 @@ impl ConsoleModel {
                 .modalities
                 .as_ref()
                 .map(|modalities| has_image_modality(&modalities.input)),
+            effort: None,
         }
     }
 }

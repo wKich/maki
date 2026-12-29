@@ -137,10 +137,7 @@ pub(crate) fn build_body(
     }
     let details = &model.details;
     let command_text = authorized_command(model);
-    let bounded_command_lines = command_text
-        .as_deref()
-        .map(count_lines)
-        .unwrap_or(0);
+    let bounded_command_lines = command_text.as_deref().map(count_lines).unwrap_or(0);
     let non_command_estimate = unique_scopes(&details.scope_rules, &model.scopes).len()
         + unique_rule_lines(&details.scope_rules, &details.allow_scopes, &model.scopes).len()
         + details.causes.len()
@@ -176,7 +173,11 @@ fn precomputed_body(model: &PermissionPromptModel, theme_generation: u64) -> Opt
     })
 }
 
-fn estimate_highlight_budget(model: &PermissionPromptModel, lines: usize, command_bytes: usize) -> bool {
+fn estimate_highlight_budget(
+    model: &PermissionPromptModel,
+    lines: usize,
+    command_bytes: usize,
+) -> bool {
     if lines > HIGHLIGHT_MAX_LINES {
         return false;
     }
@@ -288,9 +289,10 @@ impl Builder<'_> {
             .bash
             .as_ref()
             .and_then(|bash| bash.leading_cd.as_ref());
-        let explicit_workdir = display
-            .and_then(|d| d.workdir.as_deref())
-            .or(self.details.facts.workdir.as_deref());
+        let explicit_workdir =
+            display
+                .and_then(|d| d.workdir.as_deref())
+                .or(self.details.facts.workdir.as_deref());
         let effective = display.and_then(|d| d.effective_command.as_deref());
         let rewritten = display.is_some_and(|d| d.rewritten);
         let shown_authorized = if effective.is_none() {
@@ -345,7 +347,10 @@ impl Builder<'_> {
         if let Some(effective_text) = effective.filter(|value| !value.is_empty()) {
             let mut lines = vec![label_line(
                 LABEL_EFFECTIVE,
-                vec![value_span(effective_text.to_owned()), dim_span(LABEL_DISPLAY_ONLY)],
+                vec![
+                    value_span(effective_text.to_owned()),
+                    dim_span(LABEL_DISPLAY_ONLY),
+                ],
             )];
             if display.is_some_and(|d| d.rewritten) {
                 lines[0].spans.push(dim_span(LABEL_REWRITTEN));
@@ -380,12 +385,7 @@ impl Builder<'_> {
         let timeout = display
             .and_then(|d| d.timeout)
             .or(self.details.facts.timeout)
-            .or_else(|| {
-                self.model
-                    .input
-                    .get("timeout")
-                    .and_then(Value::as_u64)
-            });
+            .or_else(|| self.model.input.get("timeout").and_then(Value::as_u64));
         if let Some(timeout) = timeout {
             lines.push(label_line(
                 LABEL_TIMEOUT,
@@ -483,9 +483,7 @@ impl Builder<'_> {
                 "webfetch" => self.push_webfetch_preview(blocks),
                 _ => self.push_generic_json_preview(blocks),
             },
-            ToolKey::McpTool { .. } | ToolKey::McpServer { .. } => {
-                self.push_mcp_preview(blocks)
-            }
+            ToolKey::McpTool { .. } | ToolKey::McpServer { .. } => self.push_mcp_preview(blocks),
             ToolKey::Wildcard => self.push_generic_json_preview(blocks),
         }
     }
@@ -546,8 +544,12 @@ impl Builder<'_> {
                 preview_lines.extend(diff_lines(&old, &new));
             }
         }
-        let (display, total_lines, total_bytes, truncated, folded) =
-            bound_payload_lines(preview_lines, total_lines.max(1), total_bytes, self.expanded);
+        let (display, total_lines, total_bytes, truncated, folded) = bound_payload_lines(
+            preview_lines,
+            total_lines.max(1),
+            total_bytes,
+            self.expanded,
+        );
         header.extend(display);
         blocks.push(BodyBlock::payload(
             BlockKind::Preview,
@@ -562,11 +564,7 @@ impl Builder<'_> {
     fn push_write_preview(&self, blocks: &mut Vec<BodyBlock>) {
         let path = first_path(&self.details.facts, &self.model.input);
         let content = input_str(&self.model.input, &["content"]).unwrap_or("");
-        let append = self
-            .model
-            .input
-            .get("append")
-            .and_then(Value::as_bool);
+        let append = self.model.input.get("append").and_then(Value::as_bool);
         let mut header = Vec::new();
         if let Some(path) = &path {
             let mut spans = vec![value_span(path.clone())];
@@ -581,7 +579,11 @@ impl Builder<'_> {
         } else if let Some(append) = append {
             header.push(label_line(
                 "  intent",
-                vec![value_span(if append { LABEL_APPEND } else { LABEL_REPLACE })],
+                vec![value_span(if append {
+                    LABEL_APPEND
+                } else {
+                    LABEL_REPLACE
+                })],
             ));
         }
         header.push(label_line(LABEL_SNIPPET, vec![dim_span("")]));
@@ -735,9 +737,8 @@ impl Builder<'_> {
             } else {
                 LABEL_SCOPE_CONT
             };
-            let mapped = rule_for_scope(&self.details.scope_rules, scope).filter(|rule| {
-                widens(rule, scope)
-            });
+            let mapped =
+                rule_for_scope(&self.details.scope_rules, scope).filter(|rule| widens(rule, scope));
             let text = match mapped {
                 Some(rule) => format!("{scope} → {rule}"),
                 None => scope.clone(),
@@ -783,7 +784,11 @@ impl Builder<'_> {
             .iter()
             .enumerate()
             .map(|(index, rule)| {
-                let label = if index == 0 { LABEL_RULE } else { LABEL_SCOPE_CONT };
+                let label = if index == 0 {
+                    LABEL_RULE
+                } else {
+                    LABEL_SCOPE_CONT
+                };
                 let mut spans = vec![value_span(rule.clone())];
                 if is_broad_rule(rule) {
                     spans.push(dim_span(LABEL_BROAD));
@@ -866,10 +871,7 @@ fn cause_lines(details: &maki_agent::PermissionPromptDetails) -> Vec<SnapshotLin
     lines
 }
 
-fn unique_scopes(
-    scope_rules: &[maki_agent::PromptScopeRule],
-    scopes: &[String],
-) -> Vec<String> {
+fn unique_scopes(scope_rules: &[maki_agent::PromptScopeRule], scopes: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let candidates = scopes
@@ -904,10 +906,7 @@ fn unique_rule_lines(
     out
 }
 
-fn rule_for_scope(
-    scope_rules: &[maki_agent::PromptScopeRule],
-    scope: &str,
-) -> Option<String> {
+fn rule_for_scope(scope_rules: &[maki_agent::PromptScopeRule], scope: &str) -> Option<String> {
     scope_rules
         .iter()
         .find(|rule| rule.scope == scope)
@@ -1156,9 +1155,7 @@ fn render_command_lines(
     let protected = bash
         .map(|bash| bash.protected_ranges.as_slice())
         .unwrap_or(&[]);
-    let operators = bash
-        .map(|bash| bash.operators.as_slice())
-        .unwrap_or(&[]);
+    let operators = bash.map(|bash| bash.operators.as_slice()).unwrap_or(&[]);
     let mut lines = Vec::new();
     let mut offset = 0usize;
     let source_lines: Vec<&str> = command.split('\n').collect();
@@ -1176,13 +1173,7 @@ fn render_command_lines(
         let wrapped = if protected_here {
             vec![spans]
         } else {
-            wrap_styled_line(
-                &spans,
-                line_start,
-                width,
-                protected,
-                operators,
-            )
+            wrap_styled_line(&spans, line_start, width, protected, operators)
         };
         for (row_index, row) in wrapped.into_iter().enumerate() {
             let mut out_spans = Vec::new();
@@ -1301,9 +1292,7 @@ fn wrap_styled_line(
         if boundary >= chars.len() {
             continue;
         }
-        let after_operator = operators
-            .iter()
-            .any(|operator| operator.end == byte_pos);
+        let after_operator = operators.iter().any(|operator| operator.end == byte_pos);
         let after_space = item.ch.is_whitespace();
         if (after_operator || after_space) && !is_protected(byte_pos, protected) {
             candidates.push(boundary);
@@ -1353,7 +1342,11 @@ fn wrap_styled_line(
                             hard = start + 1;
                         }
                         while hard > start + 1
-                            && is_protected(line_start + chars[..hard].iter().map(|c| c.ch.len_utf8()).sum::<usize>(), protected)
+                            && is_protected(
+                                line_start
+                                    + chars[..hard].iter().map(|c| c.ch.len_utf8()).sum::<usize>(),
+                                protected,
+                            )
                         {
                             hard -= 1;
                         }
@@ -1388,9 +1381,11 @@ fn indent_spans(mut spans: Vec<SnapshotSpan>) -> Vec<SnapshotSpan> {
 }
 
 fn first_path(facts: &PromptToolFacts, input: &Value) -> Option<String> {
-    facts.paths.first().cloned().or_else(|| {
-        input_str(input, &["path", "file_path", "filePath"]).map(str::to_owned)
-    })
+    facts
+        .paths
+        .first()
+        .cloned()
+        .or_else(|| input_str(input, &["path", "file_path", "filePath"]).map(str::to_owned))
 }
 
 fn input_str<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -1496,7 +1491,10 @@ fn content_diff_lines(
     let lines: Vec<SnapshotLine> = bounded
         .lines()
         .map(|line| SnapshotLine {
-            spans: vec![named_span("+ ", "diff_new_sign"), named_span(line.to_owned(), "diff_new")],
+            spans: vec![
+                named_span("+ ", "diff_new_sign"),
+                named_span(line.to_owned(), "diff_new"),
+            ],
         })
         .collect();
     let (max_lines, max_bytes) = if expanded {
@@ -1504,7 +1502,8 @@ fn content_diff_lines(
     } else {
         (PREVIEW_COLLAPSED_MAX_LINES, PREVIEW_COLLAPSED_MAX_BYTES)
     };
-    let (lines, _, _, truncated, _) = bound_payload_lines(lines, total_lines, total_bytes, expanded);
+    let (lines, _, _, truncated, _) =
+        bound_payload_lines(lines, total_lines, total_bytes, expanded);
     let truncated = truncated || total_lines > max_lines || total_bytes > max_bytes;
     (lines, total_lines, total_bytes, truncated, false)
 }
@@ -1639,9 +1638,12 @@ mod tests {
             &operators,
         );
         assert!(wrapped.len() > 1);
-        assert!(wrapped.iter().skip(1).all(|row| {
-            row.first().map(|span| span.text.as_str()) == Some("    ")
-        }));
+        assert!(
+            wrapped
+                .iter()
+                .skip(1)
+                .all(|row| { row.first().map(|span| span.text.as_str()) == Some("    ") })
+        );
         let joined: String = wrapped
             .iter()
             .flat_map(|row| row.iter())
@@ -1654,7 +1656,10 @@ mod tests {
     fn heredoc_lines_are_not_wrapped() {
         let command = "cat <<EOF\nthis is a very long heredoc body that must stay intact\nEOF";
         let bash = BashAnalysis {
-            protected_ranges: vec![PromptTextRange { start: 9, end: command.len() }],
+            protected_ranges: vec![PromptTextRange {
+                start: 9,
+                end: command.len(),
+            }],
             ..Default::default()
         };
         let model = bash_model(json!({"command": command}), bash);
@@ -1764,11 +1769,17 @@ mod tests {
             .collect();
         assert_eq!(scope_lines.len(), 3, "{scope_lines:?}");
         assert_eq!(
-            scope_lines.iter().filter(|line| line.contains("cargo test")).count(),
+            scope_lines
+                .iter()
+                .filter(|line| line.contains("cargo test"))
+                .count(),
             1
         );
         assert_eq!(
-            scope_lines.iter().filter(|line| line.contains("cargo build")).count(),
+            scope_lines
+                .iter()
+                .filter(|line| line.contains("cargo build"))
+                .count(),
             1
         );
         let rule_lines: Vec<String> = output
@@ -2003,16 +2014,24 @@ mod tests {
             assert!(text.contains("[broad]"));
             assert!(text.contains("be careful"));
             assert!(text.contains("plugin_escalation"));
-            assert!(output
-                .blocks
-                .iter()
-                .filter(|block| block.kind == BlockKind::Preview)
-                .all(|block| block.folded || block.lines.iter().all(|l| !l.spans.iter().any(|s| s.text.contains("line 499")))));
-            assert!(output
-                .blocks
-                .iter()
-                .filter(|block| block.governance)
-                .all(|block| !block.folded));
+            assert!(
+                output
+                    .blocks
+                    .iter()
+                    .filter(|block| block.kind == BlockKind::Preview)
+                    .all(|block| block.folded
+                        || block
+                            .lines
+                            .iter()
+                            .all(|l| !l.spans.iter().any(|s| s.text.contains("line 499"))))
+            );
+            assert!(
+                output
+                    .blocks
+                    .iter()
+                    .filter(|block| block.governance)
+                    .all(|block| !block.folded)
+            );
         }
     }
 
@@ -2020,11 +2039,13 @@ mod tests {
     fn inline_style_is_used_for_highlighted_bash() {
         let model = bash_model(json!({"command": "echo hi"}), BashAnalysis::default());
         let output = build_body(&model, false, 80, 0);
-        assert!(output
-            .lines
-            .iter()
-            .flat_map(|line| &line.spans)
-            .any(|span| matches!(span.style, SpanStyle::Inline(_))));
+        assert!(
+            output
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| matches!(span.style, SpanStyle::Inline(_)))
+        );
     }
 
     #[test]

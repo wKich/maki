@@ -4288,7 +4288,7 @@ maki.api.register_transcript_view({
         assert_eq!(progress.kind, RowKind::Assistant);
         assert!(progress.progress_update);
 
-        panel.plugin_item_start(&chat_item(
+        panel.upsert_plugin_item(&chat_item(
             "job-1",
             "monitor",
             "running",
@@ -4302,7 +4302,7 @@ maki.api.register_transcript_view({
         assert_eq!(item.status, Some(STATUS_RUNNING));
         assert!(item.running);
 
-        panel.plugin_item_finish(&chat_item(
+        panel.upsert_plugin_item(&chat_item(
             "job-1",
             "ci",
             "finished",

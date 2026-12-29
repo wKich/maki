@@ -6632,7 +6632,10 @@ fn bash_permission_display_splits_cd_and_handler_reuses_it() {
     let projection = runtime()
         .block_on(inv.prompt_projection(&ctx))
         .expect("projection");
-    assert_eq!(projection.effective_command.as_deref(), Some("cat data.txt"));
+    assert_eq!(
+        projection.effective_command.as_deref(),
+        Some("cat data.txt")
+    );
     assert_eq!(projection.workdir.as_deref(), Some(dir_text));
     assert!(projection.rewritten);
     let output = runtime()
@@ -6791,7 +6794,10 @@ fn permission_display_runs_only_for_prompted_calls_and_is_reused_by_the_handler(
                     assert_eq!(display.workdir.as_deref(), Some("/tmp"));
                     assert_eq!(display.description.as_deref(), Some("did it"));
                     assert!(display.rewritten, "host marks a changed command rewritten");
-                    assert_eq!(display.metadata.get("source").map(String::as_str), Some("test"));
+                    assert_eq!(
+                        display.metadata.get("source").map(String::as_str),
+                        Some("test")
+                    );
                     answer_tx
                         .send(TaggedAnswer::new(id, PermissionAnswer::AllowOnce).encode())
                         .unwrap();
@@ -6872,7 +6878,9 @@ fn permission_display_failure_falls_back_to_authorized_input() {
                 if let AgentEvent::PermissionRequest { id, prompt, .. } = envelope.event {
                     let display = prompt.display.as_ref();
                     assert!(
-                        display.and_then(|d| d.effective_command.as_deref()).is_none(),
+                        display
+                            .and_then(|d| d.effective_command.as_deref())
+                            .is_none(),
                         "failed projection falls back to authorized input"
                     );
                     answer_tx

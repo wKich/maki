@@ -14982,11 +14982,10 @@ fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
 #[test]
 fn transcript_views_leave_the_session_payload_unchanged() {
     let (_full_tmp, _full_dir, _full_writer, mut full) = tempdir_app();
-    let (_view_tmp, _view_dir, _view_writer, mut viewed) =
-        tempdir_app_with_ui_config(UiConfig {
-            transcript_view: "user.quiet".into(),
-            ..UiConfig::default()
-        });
+    let (_view_tmp, _view_dir, _view_writer, mut viewed) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: "user.quiet".into(),
+        ..UiConfig::default()
+    });
     let (_other_tmp, _other_dir, _other_writer, mut other) = tempdir_app_with_ui_config(UiConfig {
         transcript_view: "acme.compact".into(),
         ..UiConfig::default()
@@ -15124,4 +15123,3 @@ fn sync_transcript_views_does_not_poll_without_a_view() {
 
     assert_eq!(app.transcript_views_generation, generation);
 }
-

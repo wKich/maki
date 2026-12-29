@@ -2780,6 +2780,7 @@ mod tests {
             .enforce(
                 &ToolKey::native(BASH_TOOL),
                 &scopes,
+                &serde_json::Value::Null,
                 None,
                 &EventSender::new(event_tx, 0),
                 None,
@@ -3506,7 +3507,7 @@ mod tests {
         );
 
         let (escalated, rules) =
-            needs_prompt(default_mgr().check_escalated(&mcp_tool_key(), &[MCP_ARGS], None));
+            needs_prompt(default_mgr().check_escalated(&mcp_tool_key(), &[MCP_ARGS], &[], None));
         assert_eq!(escalated[0].kind, PromptCauseKind::PluginEscalation);
         assert_eq!(rules[0].scope, MCP_ARGS);
 
@@ -3608,7 +3609,8 @@ mod tests {
 
     impl ProjectionSource for SpyProjection {
         fn projection(&self) -> ProjectionFuture<'_> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let value = self.value.lock().unwrap_or_else(|e| e.into_inner()).clone();
             Box::pin(std::future::ready(value))
         }
@@ -3646,7 +3648,10 @@ mod tests {
             assert_eq!(display.effective_command.as_deref(), Some("ls"));
             assert_eq!(display.workdir.as_deref(), Some("/tmp"));
             assert!(display.rewritten);
-            assert_eq!(display.metadata.get("source").map(String::as_str), Some("rtk"));
+            assert_eq!(
+                display.metadata.get("source").map(String::as_str),
+                Some("rtk")
+            );
             assert_eq!(prompt.scope_rules[0].scope, "cd /tmp && ls");
             answer_tx
                 .send(TaggedAnswer::new(id, PermissionAnswer::AllowSession).encode())
@@ -3776,10 +3781,7 @@ mod tests {
         let answers = AsyncMutex::new(answer_rx);
         let approve = async {
             let Some(Envelope {
-                event:
-                    AgentEvent::PermissionRequest {
-                        id, prompt, ..
-                    },
+                event: AgentEvent::PermissionRequest { id, prompt, .. },
                 ..
             }) = events.recv().await
             else {
